@@ -152,8 +152,6 @@ def selected_model(box):
 # Titles the open library's History needs before the Recommendations shelf uses the
 # profile's model; with fewer it shows popularity (인기순).
 RECOMMENDATION_CUTOFF = 1
-# One translation runs at a time, also across the normal and the demo library.
-BACKGROUND_BUSY = "The other library is still translating. Switch back to it to abort, or wait until it finishes."
 
 
 class SettingsDialog(QDialog):
@@ -165,7 +163,6 @@ class SettingsDialog(QDialog):
         layout.addWidget(label("Translation settings", "heading"))
         layout.addWidget(label("Use your existing OpenAI API key and a model that supports images.", "muted"))
         form = QFormLayout()
-        self.recommender = values.get("recommender", "bipn")  # chosen in demo mode
         # Chosen on the batch panel; kept when these settings are saved.
         self.panel_choice = {key: values.get(key, DEFAULTS[key])
                              for key in ("panel_mode", "enlarge_scale", "enlarge_toned", "enlarge_outside")}
@@ -269,7 +266,7 @@ class SettingsDialog(QDialog):
                     **selected_model(self.model),
                     source_language=self.source.currentText(), target_language=self.target.currentText(),
                     overlay_without_inpainting=self.overlay_without_inpainting.isChecked(),
-                    recommender=self.recommender, **self.panel_choice)
+                    **self.panel_choice)
 
     def save(self):
         values = self.values()
@@ -508,10 +505,6 @@ class MainWindow(QMainWindow):
         self.batch = BatchState()
         self.worker = None
         self.billing_context = None
-        # A translation left running in the other library (normal or demo) when switching:
-        # dict(batch, worker, session, library, selected, view, aborting, notice). It keeps
-        # saving there until that library is opened again, which takes it back.
-        self.background = None
         self.zip_worker = None
         self.exporting = False
         self.closing = False
@@ -745,7 +738,6 @@ class MainWindow(QMainWindow):
         self.recommendation_page.historyRequested.connect(self.open_history_details)
         self.recommendation_page.deleteRequested.connect(self.delete_history_manga)
         self.recommendation_page.recommendationRequested.connect(self.show_manga_details)
-        self.recommendation_page.recommenderChanged.connect(self.choose_recommender)
         self.details_page = MangaDetailsPage()
         self.restart_requested = False
         self.restart_button = TitleBarRestart(self)
@@ -779,15 +771,13 @@ class MainWindow(QMainWindow):
         self.center_scroll.zoomChanged.connect(self.schedule_save)
         self.show_page(1)
         QApplication.instance().installEventFilter(self)
-        from .demo_mode import DemoModeController
-        self.demo_mode = DemoModeController(self)
         if self.recycle_recovery_error:
             QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Workspace recovery", self.recycle_recovery_error))
 
     def restart_app(self):
         if self.closing or self.recycling_workspace or self.loading_workspace:
             return
-        if self.batch.running or self.background_running() or self.exporting:
+        if self.batch.running or self.exporting:
             if QMessageBox.question(self, "Restart app",
                     "Restarting will interrupt active processing. "
                     "Completed pages will be kept. Restart now?",
@@ -795,7 +785,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
         page = self.pages.currentIndex()
-        self.restart_location = dict(page=page, demo=self.demo_mode.active)
+        self.restart_location = dict(page=page)
         if page == 2 and self.details_page.manga:
             results = self.details_page.results
             self.restart_location.update(manga=self.details_page.manga.metadata(),
@@ -813,8 +803,6 @@ class MainWindow(QMainWindow):
             self.restart_requested = False
 
     def restore_restart_location(self, location):
-        if location.get("demo") and not self.demo_mode.enter():
-            return
         page = location.get("page")
         if page == 0 and location.get("batch") == self.batch.batch_id:
             # Apply scroll offsets after the workspace has its visible dimensions.
@@ -1057,12 +1045,9 @@ class MainWindow(QMainWindow):
             sync.message if sync else self.activity_error or 'Saved on this computer', enabled=sync is not None)
 
     def connect_activity_sync(self, sync):
-        """Follow a profile's sync only while its library (normal or demo) is open."""
-        def current(handler):
-            return lambda *args: handler(*args) if self.library_store.activity_sync is sync else None
-        sync.statusChanged.connect(current(self.activity_sync_status))
-        sync.recordsChanged.connect(current(self.refresh_activity_details))
-        sync.recommendationsOutdated.connect(current(self.reload_recommendations))
+        sync.statusChanged.connect(self.activity_sync_status)
+        sync.recordsChanged.connect(self.refresh_activity_details)
+        sync.recommendationsOutdated.connect(self.reload_recommendations)
 
     def activity_sync_status(self, message):
         if self.library_store.activity_sync is not None:
@@ -1072,26 +1057,11 @@ class MainWindow(QMainWindow):
         if hasattr(self.catalog, "reload_recommendations"):
             self.catalog.reload_recommendations()
 
-    def choose_recommender(self, model):
-        """Switch the demo's Recommendations shelf between LightGCN and BIPN and remember the choice."""
-        if getattr(self.catalog, "recommender", model) == model:
-            return
-        self.catalog.recommender = self.preferences["recommender"] = model
-        try:
-            save_preferences(self.preferences)
-        except OSError as exc:
-            self.notice.setText("Could not remember the recommendation model: "
-                                + redact(exc, credential_values(self.preferences)))
-        self.catalog.reload_recommendations()
-
     def retry_activity_sync(self):
         sync = self.library_store.activity_sync
         if sync is not None:
             sync.timer.stop()
             sync.flush()
-
-    def background_running(self):
-        return self.background is not None and self.background["worker"].isRunning()
 
     def can_change_batch(self):
         return not (self.batch.running or self.exporting or self.closing or self.recycling_workspace or self.loading_workspace
@@ -1200,18 +1170,9 @@ class MainWindow(QMainWindow):
                     left_scroll=self.left_scroll.verticalScrollBar().value(),
                     center_scroll=self.center_scroll.verticalScrollBar().value(), image_zoom=self.center_scroll.zoom)
 
-    def save_background(self):
-        """Saves the background translation to its own library's session and History."""
-        run = self.background
-        try:
-            for store in (run["session"], run["library"]):
-                store.save(run["batch"], run["selected"], run["view"], credential_values(self.preferences))
-        except OSError:
-            run["notice"] = "Workspace could not be saved. Your translated image files are still saved."
-
     def save_session(self, progress=True):
         if (self.session_store is None or self.restoring_session or self.recycling_workspace
-                or self.loading_workspace or getattr(self, "switching_demo", False)):
+                or self.loading_workspace):
             return
         self.save_timer.stop()
         view = self.session_view()
@@ -1781,9 +1742,6 @@ class MainWindow(QMainWindow):
                 return
         if self.worker is not None and self.worker.isRunning():
             return
-        if self.background_running():
-            self.notice.setText(BACKGROUND_BUSY)
-            return
         if self.worker is not None and hasattr(self.worker, "stop_billing"):
             self.worker.stop_billing()
         resume = not restart and (any(job.status != "queued" for job in self.batch.jobs)
@@ -1809,8 +1767,6 @@ class MainWindow(QMainWindow):
                                                       outside=self.outside_choice.isChecked())
         else:
             self.worker = self.worker_factory(jobs, self.preferences, self)
-        if getattr(self, "demo_mode", None) is not None and self.demo_mode.active and hasattr(self.worker, "directory"):
-            self.worker.directory = self.session_store.runs / Path(self.worker.directory).name
         self.billing_context = self.worker
         self.worker.workspace_jobs = self.batch.jobs
         self.worker.batch_id = self.batch.batch_id
@@ -1830,11 +1786,6 @@ class MainWindow(QMainWindow):
         self.refresh()
         self.save_session()
         self.worker.start()
-
-    def background_sender(self):
-        run = self.background
-        sender = self.sender()
-        return run if run is not None and sender is not None and sender is run["worker"] else None
 
     @staticmethod
     def apply_job_event(batch, event, stopping):
@@ -1884,26 +1835,7 @@ class MainWindow(QMainWindow):
         return (f"{'Aborted' if result.get('cancelled') else 'Batch finished'} · {stats['finished']} {done} · {stats['failed']} failed"
                 + (f" · {warnings} with warnings" if warnings else ""))
 
-    def background_event(self, run, event):
-        kind = event["kind"]
-        if kind == "billing":
-            if not self.closing:
-                run["batch"].apply_billing(event)
-                self.save_background()
-            return
-        if kind == "notice" or (run["aborting"] and kind == "stage"):
-            return
-        job = self.apply_job_event(run["batch"], event, self.closing or run["aborting"])
-        if job is not None and kind in {"started", "finished", "usage", "warning", "staged", "batch_error"}:
-            self.save_background()
-        if getattr(self, "demo_mode", None) is not None:
-            self.demo_mode.sync()
-
     def on_event(self, event):
-        run = self.background_sender()
-        if run is not None:
-            self.background_event(run, event)
-            return
         if event["kind"] == "billing":
             if self.closing or (self.sender() is not None and self.sender() is not self.billing_context):
                 return
@@ -1936,12 +1868,6 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def on_completed(self, result):
-        run = self.background_sender()
-        if run is not None:
-            run["aborting"] = False
-            run["notice"] = self.finish_run(run["batch"], result)
-            self.save_background()
-            return
         self.aborting = False
         self.burst_timer.stop()
         self.notice.setText(self.finish_run(self.batch, result))
@@ -1951,7 +1877,6 @@ class MainWindow(QMainWindow):
 
     def worker_stopped(self):
         self.refresh()
-        self.demo_mode.sync()   # a background translation may have ended
         if self.closing and not self.exporting:
             self.close()
 
@@ -1962,10 +1887,9 @@ class MainWindow(QMainWindow):
         if pending_count is None:
             pending_count = 0 if running or restart else len(self.batch.pending_jobs)
         worker_active = self.worker is not None and self.worker.isRunning()
-        background_active = self.background_running()
         self.translate.setEnabled(bool(pending_count or running or (restart and self.batch.jobs))
                                   and not self.exporting and not self.closing and not self.aborting
-                                  and (running or not (worker_active or background_active)))
+                                  and (running or not worker_active))
         complete = bool(self.batch.jobs) and not pending_count and not restart
         if self.aborting:
             text = "Aborting…"
@@ -1989,8 +1913,6 @@ class MainWindow(QMainWindow):
         elif complete:
             tooltip = ("All pages are finished. Change Text size to restart enlargement." if enlarge else
                        "All images already have translated outputs.")
-        elif background_active:
-            tooltip = BACKGROUND_BUSY
         elif restart:
             tooltip = "Enlarge every page again from its original image using the selected text size."
         elif enlarge:
@@ -2106,8 +2028,6 @@ class MainWindow(QMainWindow):
                 self.notice.setText(("Enlarging: " if enlarge else "Translating: ") + ", ".join(active))
 
     def tick(self):
-        if getattr(self, "demo_mode", None) is not None:
-            self.demo_mode.sync()
         if self.batch.running:
             self.refresh()
             if not self.save_timer.isActive():
@@ -2155,15 +2075,11 @@ class MainWindow(QMainWindow):
         self.save_session()
         active_worker = self.worker is not None and self.worker.isRunning()
         active_export = self.zip_worker is not None and self.zip_worker.isRunning()
-        background = self.background_running()
-        if active_worker or active_export or background:
+        if active_worker or active_export:
             self.closing = True
             if active_worker:
                 self.aborting = True
                 self.worker.cancel()
-            if background:
-                self.background["aborting"] = True
-                self.background["worker"].cancel()
             self.notice.setText("Stopping translation and closing; completed images are saved.")
             self.refresh()
             event.ignore()

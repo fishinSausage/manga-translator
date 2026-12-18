@@ -7,10 +7,7 @@ raw little-endian float32 rows per title plus the AniList title IDs and degrees 
 train.csv is only read. Run it with a Python that has torch, numpy and scipy, such as the
 client's runtime:
 
-    ..\\Client\\runtime\\python.exe scripts/export_bipn.py --train <AniList split>\\train.csv --user <AniList user ID>
-
---user also writes that trained AniList user's own ranking (their learned user vector, not a
-fold-in), which the API serves to demo profiles.
+    ..\\Client\\runtime\\python.exe scripts/export_bipn.py --train <AniList split>\\train.csv
 """
 import argparse
 import ast
@@ -21,7 +18,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recommendations import (BIPN_DIRECTORY, BIPN_GATE, BIPN_GLOBAL1, BIPN_LAYER0, BIPN_LIKE1, BIPN_META,
-                             BIPN_SCORING, DERIVED, TRAINED_COUNT, TRAINED_USER_FILE)
+                             BIPN_SCORING, DERIVED)
 
 RUN = BIPN_DIRECTORY / 'all9_top3_full_b0.3_l2_0.001.pth'
 RESULT = BIPN_DIRECTORY / 'all9_top3_full_b0.3_l2_0.001_result.json'
@@ -30,7 +27,7 @@ CUTOFFS = {'high_progress': 0.1, 'engaged_span': 17, 'silent_drop': 180}
 LAYERS = 2   # --layers 2 --graph paper: E0 + E1/2 + E2/3
 
 
-def export(run, result, train, directory, user=None):
+def export(run, result, train, directory):
     import numpy as np
     import scipy.sparse as sp
     import torch
@@ -106,29 +103,8 @@ def export(run, result, train, directory, user=None):
     files = ((BIPN_SCORING, scoring[1:]),
              (BIPN_LAYER0, title0[1:]), (BIPN_GLOBAL1, title_global1[1:]), (BIPN_LIKE1, title_like1[1:]),
              (BIPN_GATE, gate))
-    extra = []
-    if user is not None:
-        if user not in new_user:
-            raise ValueError(f'AniList user {user} is not in {train}')
-        number = new_user[user]
-        likes = sorted(title for owner, title in liked if owner == number)
-        # As BIPN.full_predict for a trained user: the like gate over their liked titles, mixed
-        # with their propagated vectors on both graphs.
-        point = np.zeros(size)
-        if likes:
-            mine, behavior = user_global[number], state['bhv_embs'].numpy().astype(np.float64)[-1]
-            rows = np.tile(mine, (len(likes), 1)), title_global[likes], np.tile(behavior, (len(likes), 1))
-            rz = 1 / (1 + np.exp(-(np.concatenate(rows, 1) @ state['RZ.weight'].numpy().T)))
-            candidate = np.tanh(np.concatenate([rz[:, :size] * rows[0], rows[1], rows[2]], 1)
-                                @ state['U.weight'].numpy().T)
-            point = (rz[:, size:] * candidate).sum(0)
-        share = 1 / (len(likes) + 1e-8)
-        vector = np.concatenate([(1 - share) * point, share * (user_global[number] + user_like[number])])
-        order = np.argsort(-(scoring[1:] @ vector), kind='stable')[:TRAINED_COUNT]
-        extra.append((TRAINED_USER_FILE, json.dumps(dict(source=Path(run).name, anilist_user=user,
-                                                         ranking=[title_ids[k] for k in order])).encode()))
     for name, content in [(name, values.astype('<f4').tobytes()) for name, values in files] + [
-            (BIPN_META, json.dumps(meta).encode())] + extra:
+            (BIPN_META, json.dumps(meta).encode())]:
         path = Path(directory) / name
         temporary = path.with_suffix(path.suffix + '.tmp')
         temporary.write_bytes(content)
@@ -142,9 +118,8 @@ def main(argv=None):
     parser.add_argument('--run', type=Path, default=RUN)
     parser.add_argument('--result', type=Path, default=RESULT)
     parser.add_argument('--output', type=Path, default=BIPN_DIRECTORY)
-    parser.add_argument('--user', type=int, help="also write this trained AniList user's ranking")
     args = parser.parse_args(argv)
-    titles, dimensions = export(args.run, args.result, args.train, args.output, args.user)
+    titles, dimensions = export(args.run, args.result, args.train, args.output)
     print(f'Exported {titles} titles x {dimensions} dimensions to {args.output}')
     return 0
 

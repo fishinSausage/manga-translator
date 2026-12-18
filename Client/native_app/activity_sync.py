@@ -44,22 +44,14 @@ class ActivitySync(QObject):
     recordsChanged = pyqtSignal()
     recommendationsOutdated = pyqtSignal()  # a rating or a new title reached the server
 
-    def __init__(self, origin, directory, parent=None, demo=False, shared=None):
+    def __init__(self, origin, directory, parent=None):
         super().__init__(parent)
         self.origin = origin.rstrip('/')
-        self.demo = demo  # registers as a demo profile, which retraining leaves out
         namespace = hashlib.sha256(self.origin.encode()).hexdigest()[:16]
         directory = Path(directory)
-        if shared is not None:
-            # One profile for every computer (the demo's): a fixed (app_id, credential) built into
-            # the client, so no protected credential is kept. It has its own journal.
-            app_id, self.token = shared
-            namespace += '-' + str(uuid.UUID(app_id))[:8]
         self.profile_path = directory / f'activity-profile-{namespace}.json'
         self.path = directory / f'activity-{namespace}.json'
-        if shared is not None:
-            self.profile = dict(app_id=app_id)
-        elif self.profile_path.exists():
+        if self.profile_path.exists():
             self.profile = json.loads(self.profile_path.read_text(encoding='utf-8'))
             uuid.UUID(self.profile['app_id'])
             self.token = _dpapi(base64.b64decode(self.profile['protected_token'], validate=True), True).decode('ascii')
@@ -196,7 +188,7 @@ class ActivitySync(QObject):
         if self.reply is not None:
             return
         if not self.ready:
-            body = dict(app_id=self.profile['app_id'], **(dict(demo=True) if self.demo else {}))
+            body = dict(app_id=self.profile['app_id'])
             self._request('POST', '/v1/profiles', body, self._registered)
             return
         if not self.state['pending']:

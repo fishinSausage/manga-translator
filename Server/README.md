@@ -33,7 +33,7 @@ Double-click [Start_Server.bat](Start_Server.bat) or run this from `Server`:
 
 Enter your PostgreSQL password when prompted. The server listens on `http://127.0.0.1:8000`; interactive API documentation is at `http://127.0.0.1:8000/docs`. Press Ctrl+C in that terminal to stop the API. The importer runs separately and newly committed entries appear in search without restarting the server.
 
-Startup also creates the [app activity tables](docs/activity-schema.postgresql.sql) if absent. The database user needs permission to create them on the first run. App `user_id` and `entry_id` values start at 1000000000001 so they never collide with training CSV IDs; the first startup after this change renumbers existing app rows once (see [the schema](docs/manga-schema.md#app-activity)). Ratings, reading status, favorites and chapter progress sync under a per-app profile, and a title the app removes from its library is deleted from it. Clients' demo libraries share one demo profile (a fixed ID and credential built into the client), flagged `app_profiles.demo`, which retraining should leave out. Training/evaluation CSVs are not imported or changed. Restart an older API process to enable [the activity routes](../API_CONTRACT.md#4-app-profile-and-activity).
+Startup also creates the [app activity tables](docs/activity-schema.postgresql.sql) if absent. The database user needs permission to create them on the first run. App `user_id` and `entry_id` values start at 1000000000001 so they never collide with training CSV IDs; the first startup after this change renumbers existing app rows once (see [the schema](docs/manga-schema.md#app-activity)). Ratings, reading status, favorites and chapter progress sync under a per-app profile, and a title the app removes from its library is deleted from it. Training/evaluation CSVs are not imported or changed. Restart an older API process to enable [the activity routes](../API_CONTRACT.md#4-app-profile-and-activity).
 
 - `GET /v1/mangas?search=one%20piece&limit=10` returns matching titles, cover URLs and versions.
 - `GET /v1/mangas/30013/cover` returns the stored image bytes with `Cache-Control: no-cache`.
@@ -65,17 +65,16 @@ This PC must be on with the API running while the laptop uses it. Library sync a
 `Collaborative Filtering/LightGCN/` holds the λ=1e-3, 3-layer LightGCN run from
 `fishinSausage/BIPN-AniList` (`LightGCN/results/runs`, commit `d32d42aed460`):
 
-- `lambda0.001_layers3.pth` and `.json`: the trained run (best epoch 310; test recall@20 0.3282, NDCG@20 0.1996).
+- `lambda0.001_layers3.json`: the trained run's result (best epoch 310; test recall@20 0.3282, NDCG@20 0.1996).
 - `lightgcn.py`, `preprocess.py`: the code that trained it, for reference.
 - `item_final.f32`, `item_embedding.f32`, `item_final.json`: the final and layer-0 title embeddings and their AniList IDs, which the API reads. The API needs no torch or numpy.
 
-After replacing the run, export it again with a Python that has torch, such as the client's:
+The checkpoint `lambda0.001_layers3.pth` is not included because it holds AniList user IDs
+and a learned vector for each user. To use another run, place its checkpoint here and export it with a Python that has torch, such as the client's:
 
 ```powershell
-..\Client\runtime\python.exe scripts/export_lightgcn.py --user <AniList user ID>
+..\Client\runtime\python.exe scripts/export_lightgcn.py
 ```
-
-`--user` also writes `trained_user.json`: the top 300 titles of that trained AniList user's own ranking (their final user embedding against every title's). Demo profiles get this ranking instead of a fold-in, without the titles they have listed. For that user, the top 20 without their training titles is the same list as the model's evaluation.
 
 Restart the API afterwards; it reads the export once. Without the export, every request gets popularity.
 
@@ -86,17 +85,15 @@ An app profile gets LightGCN picks once it has a liked title (`scaled_like = 1`)
 `Collaborative Filtering/BIPN/` holds the BIPN run with the top 3 behaviors from
 `fishinSausage/BIPN-AniList` (commit `75eef8179c92`):
 
-- `all9_top3_full_b0.3_l2_0.001.pth` and `_result.json`: the trained run (best epoch 6; test recall@20 0.3669, NDCG@20 0.2223). Its behaviors are the 9 base behaviors (6 statuses plus like, neutral and dislike) and high progress (cut-off 0.1), engaged span (17 days) and silent drop (180 days).
+- `all9_top3_full_b0.3_l2_0.001_result.json`: the trained run's result (best epoch 6; test recall@20 0.3669, NDCG@20 0.2223). Its behaviors are the 9 base behaviors (6 statuses plus like, neutral and dislike) and high progress (cut-off 0.1), engaged span (17 days) and silent drop (180 days).
 - `model.py`, `lightGCN.py`, `data_process.py`: the code that trained it and the rules that turn AniList rows into behaviors, for reference.
 - `bipn.json`, `item_scoring.f32`, `item_layer0.f32`, `item_global_layer1.f32`, `item_like_layer1.f32`, `gate.f32`: the title tensors, degrees and gate weights the API reads. The API needs no torch or numpy; loading takes about a second and a ranking about 150 ms.
 
-The export rebuilds the run's two graphs from the training split, so it needs its `train.csv` (read only). Run it with a Python that has torch, numpy and scipy, such as the client's:
+The checkpoint `all9_top3_full_b0.3_l2_0.001.pth` is not included because it holds a learned vector for each user. The export reads it and rebuilds the run's two graphs from the training split, so it also needs its `train.csv` (read only). Run it with a Python that has torch, numpy and scipy, such as the client's:
 
 ```powershell
-..\Client\runtime\python.exe scripts/export_bipn.py --train <split folder>\train.csv --user <AniList user ID>
+..\Client\runtime\python.exe scripts/export_bipn.py --train <split folder>\train.csv
 ```
-
-`--user` also writes `trained_user.json` with that trained user's top 300 titles, scored as the model scores its training users; demo profiles get it as for LightGCN.
 
 Restart the API afterwards. Without the export, `model=bipn` gets popularity.
 
@@ -170,28 +167,3 @@ LIMIT 20;
 ```
 
 A stored cover has positive `cover_bytes` and a positive version. A new manga without an available cover has no cover row and version 0.
-
-## Tests
-
-From `Server`:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-HTTP tests use fixtures. Database tests run only when `TEST_DATABASE_URL` points to a disposable PostgreSQL database; they create and remove their own unique schema. They do not select `manga_catalog` automatically.
-
-The API-to-native-Client popularity flow also has a fixture check. From the
-project root, run:
-
-```powershell
-.\Server\.venv\Scripts\python.exe -m unittest discover -s tests/integration -p test_popularity_flow.py -v
-```
-
-For an existing test database, set its connection string before running the same test command:
-
-```powershell
-$env:TEST_DATABASE_URL = 'host=127.0.0.1 port=5432 dbname=manga_catalog_test user=postgres'
-```
-
-Database tests require authentication to be configured already, such as an existing `PGPASSWORD`; they do not prompt for a password.

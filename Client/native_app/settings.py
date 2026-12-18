@@ -9,7 +9,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parents[1]
 PREFERENCES = APP / "output" / "native-app" / "settings.json"
 DEFAULTS = dict(api_key="", admin_api_key="", model="", source_language="Japanese", target_language="Korean",
-                overlay_without_inpainting=False, reasoning_effort="low", recommender="bipn",
+                overlay_without_inpainting=False, reasoning_effort="low",
                 panel_mode="translate", enlarge_scale=1.75, enlarge_toned=True, enlarge_outside=False)
 LANGUAGES = ("Japanese", "Korean", "English", "Chinese (Simplified)", "Chinese (Traditional)",
              "French", "German", "Spanish", "Portuguese", "Italian", "Russian", "Vietnamese",
@@ -17,9 +17,6 @@ LANGUAGES = ("Japanese", "Korean", "English", "Chinese (Simplified)", "Chinese (
 
 
 REASONING_EFFORTS = ("low", "medium")
-# Models the catalog server can use for the Recommendations shelf. The normal library always uses
-# BIPN; "recommender" saves the model picked in demo mode.
-RECOMMENDERS = ("lightgcn", "bipn")
 # The batch panel's last mode: translate, or only enlarge bubble lettering by enlarge_scale,
 # with enlarge_toned for white-edged lettering on screentone too.
 PANEL_MODES = ("translate", "enlarge")
@@ -94,8 +91,6 @@ def load_preferences(path=PREFERENCES):
                     values[key] = DEFAULTS[key]
             if raw.get("reasoning_effort") in REASONING_EFFORTS:
                 values["reasoning_effort"] = raw["reasoning_effort"]
-            if raw.get("recommender") in RECOMMENDERS:
-                values["recommender"] = raw["recommender"]
             if raw.get("panel_mode") in PANEL_MODES:
                 values["panel_mode"] = raw["panel_mode"]
             if enlarge_scale(raw.get("enlarge_scale")):
@@ -129,8 +124,6 @@ def save_preferences(values, path=PREFERENCES):
     raw["reasoning_effort"] = (values.get("reasoning_effort") if values.get("reasoning_effort") in REASONING_EFFORTS
                                else DEFAULTS["reasoning_effort"])
     raw["overlay_without_inpainting"] = values.get("overlay_without_inpainting") is True
-    raw["recommender"] = (values.get("recommender") if values.get("recommender") in RECOMMENDERS
-                          else DEFAULTS["recommender"])
     raw["panel_mode"] = values.get("panel_mode") if values.get("panel_mode") in PANEL_MODES else DEFAULTS["panel_mode"]
     raw["enlarge_scale"] = enlarge_scale(values.get("enlarge_scale")) or DEFAULTS["enlarge_scale"]
     raw["enlarge_toned"] = values.get("enlarge_toned") is not False

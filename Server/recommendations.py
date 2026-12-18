@@ -223,28 +223,6 @@ class BIPNModel:
         return [self.ids[row] for row in best]
 
 
-# ---- a trained user's own ranking ---------------------------------------------------------
-# The demo profile is served the sample AniList user's ranking from the trained model itself,
-# not a fold-in. export_lightgcn.py / export_bipn.py --user write it next to the title files.
-TRAINED_USER_FILE = 'trained_user.json'
-TRAINED_COUNT = 300   # enough titles to fill a shelf after the profile's own titles are removed
-
-
-def load_trained_ranking(directory):
-    """The trained user's AniList title IDs, best first, read once; None while not exported."""
-    key = 'trained:' + str(Path(directory).resolve())
-    with _lock:
-        if key not in _loaded:
-            path = Path(directory) / TRAINED_USER_FILE
-            if not path.is_file():
-                return None
-            ranking = [int(value) for value in json.loads(path.read_text(encoding='utf-8'))['ranking']]
-            if not ranking or len(set(ranking)) != len(ranking):
-                raise ValueError('%s has an empty or repeated ranking' % path)
-            _loaded[key] = ranking
-        return _loaded[key]
-
-
 def load_bipn(directory=BIPN_DIRECTORY):
     """The BIPN export in directory, read once; None while it has not been exported."""
     key = 'bipn:' + str(Path(directory).resolve())

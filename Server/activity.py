@@ -68,8 +68,6 @@ def ensure_activity_schema(connection):
 class Profile(BaseModel):
     model_config = ConfigDict(extra='forbid')
     app_id: UUID
-    # A client's demo library; its rows are left out when the model is retrained.
-    demo: bool = Field(default=False, strict=True)
 
 
 class PageProgress(BaseModel):
@@ -115,8 +113,8 @@ def credential_hash(authorization):
 
 
 def profile_user(connection, token_hash):
-    """(user_id, demo) of the profile with this credential, or None."""
-    return connection.execute('SELECT user_id, demo FROM app_profiles WHERE token_hash = %s', (token_hash,)).fetchone()
+    """The (user_id,) row of the profile with this credential, or None."""
+    return connection.execute('SELECT user_id FROM app_profiles WHERE token_hash = %s', (token_hash,)).fetchone()
 
 
 def router(error):
@@ -138,8 +136,8 @@ def router(error):
     def register(body: Profile, request: Request, authorization: str | None = Header(default=None)):
         token_hash = digest(authorization)
         with request.app.state.connect() as connection, connection.transaction():
-            connection.execute('INSERT INTO app_profiles (app_id, token_hash, demo) VALUES (%s, %s, %s) '
-                               'ON CONFLICT (app_id) DO NOTHING', (body.app_id, token_hash, body.demo))
+            connection.execute('INSERT INTO app_profiles (app_id, token_hash) VALUES (%s, %s) '
+                               'ON CONFLICT (app_id) DO NOTHING', (body.app_id, token_hash))
             row = connection.execute('SELECT user_id FROM app_profiles WHERE app_id = %s AND token_hash = %s',
                                      (body.app_id, token_hash)).fetchone()
             if row is None:

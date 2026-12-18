@@ -11,7 +11,7 @@ from pydantic import BaseModel
 import psycopg
 from popularity import POPULARITY_FILE, load_snapshot
 from activity import credential_hash, profile_user, router as activity_router
-from recommendations import BIPN_DIRECTORY, MODEL_DIRECTORY, load_bipn, load_embeddings, load_trained_ranking
+from recommendations import BIPN_DIRECTORY, MODEL_DIRECTORY, load_bipn, load_embeddings
 
 
 logger = logging.getLogger(__name__)
@@ -190,23 +190,10 @@ def create_app(connection_factory=None, popularity_file=None, model_directory=No
             """, patterns).fetchall()
         return {"items": [catalog_item(row) for row in rows]}
 
-    def trained_ranking(request, model):
-        """The trained sample user's ranking from the model itself, for demo profiles; None if not exported.
-
-        The demo then shows what the trained model recommends to that user rather than a fold-in.
-        """
-        directory = request.app.state.bipn_directory if model == "bipn" else request.app.state.model_directory
-        try:
-            return load_trained_ranking(directory)
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.exception("The %s trained user ranking could not be loaded; folding in", model)
-            return None
-
     def personalized(request, token_hash, limit, model):
         """The chosen model's items for a known app profile it can rank, else None.
 
         LightGCN needs a liked title in the model; BIPN needs any listed title in the model.
-        A demo profile gets the exported trained user's own ranking instead (see trained_ranking).
         """
         with request.app.state.connect() as connection:
             profile = profile_user(connection, token_hash)
@@ -218,12 +205,6 @@ def create_app(connection_factory=None, popularity_file=None, model_directory=No
                 (profile[0],)).fetchall()]
             if not activity:
                 return None
-            if profile[1]:
-                ranking = trained_ranking(request, model)
-                if ranking is not None:
-                    seen = {row["media_id"] for row in activity}
-                    return titled_items(connection, [manga_id for manga_id in ranking if manga_id not in seen],
-                                        limit) or None
             try:
                 if model == "bipn":
                     ranker = load_bipn(request.app.state.bipn_directory)

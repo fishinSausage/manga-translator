@@ -2,9 +2,9 @@
 import math
 import os
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QSize, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPalette, QPixmap, QPolygonF
-from PyQt6.QtWidgets import (QButtonGroup, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+from PyQt6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout,
     QWidget, QFrame, QMenu)
 
@@ -25,8 +25,6 @@ QWidget#libraryHome QPushButton:hover { background: #7e90ff; }
 QWidget#libraryHome QPushButton:disabled { background: #303b60; color: #8b96b4; }
 QWidget#libraryHome QPushButton#shelfArrow { background: #263146; color: #edf1fa; border: 1px solid #3b4860; padding: 3px; }
 QWidget#libraryHome QPushButton#shelfArrow:disabled { background: #1d2433; color: #5f6a83; border-color: #2a3447; }
-QWidget#libraryHome QPushButton#recommenderMode { background: #263146; color: #a5b1c6; border: 1px solid #3b4860; padding: 8px 12px; }
-QWidget#libraryHome QPushButton#recommenderMode:checked { background: #2f6f5b; color: white; border-color: #58c39b; }
 QWidget#libraryHome QScrollBar:horizontal { background: #161b26; height: 12px; }
 QWidget#libraryHome QScrollBar::handle:horizontal { background: #45516b; border-radius: 5px; min-width: 30px; }
 QWidget#libraryHome QScrollBar::add-line:horizontal, QWidget#libraryHome QScrollBar::sub-line:horizontal { width: 0; }
@@ -147,8 +145,6 @@ class MangaShelf(QFrame):
         header.addStretch()
         self.gallery = QListWidget()
         self.gallery.setAccessibleName(title)
-        self.columns = None  # None: one scrolling row; a number: that many per row, fitted to the width
-        self.arrows = []
         for direction, text in ((-1, "‹"), (1, "›")):
             button = QPushButton(text)
             button.setObjectName("shelfArrow")
@@ -156,7 +152,6 @@ class MangaShelf(QFrame):
             button.setAccessibleName(f"Scroll {title.lower()} {'left' if direction < 0 else 'right'}")
             button.clicked.connect(lambda checked=False, step=direction: self.scroll(step))
             header.addWidget(button)
-            self.arrows.append(button)
         layout.addLayout(header)
         self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
         self.gallery.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -175,7 +170,6 @@ class MangaShelf(QFrame):
         self.gallery.setMinimumHeight(263)
         self.gallery.itemClicked.connect(self.activate)
         self.gallery.itemActivated.connect(self.activate)
-        self.gallery.viewport().installEventFilter(self)
         layout.addWidget(self.gallery)
         self.empty = QLabel(empty_text, self.gallery.viewport())
         self.empty.setObjectName("libraryMuted")
@@ -184,42 +178,6 @@ class MangaShelf(QFrame):
         overlay = QVBoxLayout(self.gallery.viewport())
         overlay.addWidget(self.empty)
         self._entries = None
-
-    def set_columns(self, columns):
-        """Lay the entries out as rows of `columns` that fill the width, or as one scrolling row (None)."""
-        self.columns = columns
-        grid = columns is not None
-        self.gallery.setWrapping(grid)
-        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff if grid
-                                                  else Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        for button in self.arrows:
-            button.setVisible(not grid)
-        if not grid:
-            self.gallery.setIconSize(QSize(142, 190))
-            self.gallery.setGridSize(QSize(166, 242))
-            self.gallery.setMaximumHeight(16777215)
-            self.gallery.setMinimumHeight(263)
-        self.fit_columns()
-
-    def fit_columns(self):
-        if self.columns is None:
-            return
-        cell = max(60, self.gallery.viewport().width() // self.columns)
-        # Covers keep their 142 x 190 shape and are never drawn larger than that.
-        width = min(142, cell - 24)
-        icon = QSize(width, round(width * 190 / 142))
-        self.gallery.setIconSize(icon)
-        self.gallery.setGridSize(QSize(cell, icon.height() + 52))
-        rows = max(1, -(-self.gallery.count() // self.columns))
-        height = rows * (icon.height() + 52) + 2 * self.gallery.frameWidth() + 4
-        self.gallery.setMinimumHeight(height)
-        self.gallery.setMaximumHeight(height)
-
-    def eventFilter(self, watched, event):
-        # The list's viewport gets its new width last, so fit the grid on the viewport's resize.
-        if watched is self.gallery.viewport() and event.type() == QEvent.Type.Resize:
-            self.fit_columns()
-        return super().eventFilter(watched, event)
 
     def scroll(self, direction):
         bar = self.gallery.horizontalScrollBar()
@@ -254,7 +212,6 @@ class MangaShelf(QFrame):
             self.gallery.addItem(item)
         self.empty.setVisible(not entries)
         self.gallery.horizontalScrollBar().setValue(scroll)
-        self.fit_columns()
 
 
 def rating_stars(rating):
@@ -270,9 +227,6 @@ class LibraryPage(QWidget):
     historyRequested = pyqtSignal(str)
     recommendationRequested = pyqtSignal(str)
     deleteRequested = pyqtSignal(str)
-    recommenderChanged = pyqtSignal(str)
-    RECOMMENDERS = (("lightgcn", "LightGCN", "Recommend with LightGCN, from the titles you liked"),
-                    ("bipn", "BIPN", "Recommend with BIPN (top 3 behaviors), from every title in your library"))
 
     def __init__(self, catalog, parent=None):
         super().__init__(parent)
@@ -291,33 +245,6 @@ class LibraryPage(QWidget):
         titles.addWidget(subtitle)
         top.addLayout(titles)
         top.addStretch()
-        # Checkable pair, shown only in demo mode; the checked button reads "● Name · on".
-        self.recommender_enabled = False
-        self.recommender_buttons = {}
-        self.recommender_group = QButtonGroup(self)
-        for model, name, tip in self.RECOMMENDERS:
-            button = QPushButton(name)
-            button.setObjectName("recommenderMode")
-            button.setCheckable(True)
-            button.setMinimumHeight(40)
-            button.setToolTip(tip)
-            self.recommender_group.addButton(button)
-            self.recommender_buttons[model] = button
-            button.clicked.connect(lambda _checked, model=model: self.choose_recommender(model))
-            top.addWidget(button)
-        top.addSpacing(12)
-        self.demo_open = QPushButton("Demo mode")
-        self.demo_open.setObjectName("shelfArrow")
-        self.demo_open.setMinimumHeight(40)
-        self.demo_open.setMinimumWidth(125)
-        self.demo_open.setToolTip("Open your separate demo library")
-        top.addWidget(self.demo_open)
-        self.demo_exit = QPushButton("Exit demo")
-        self.demo_exit.setObjectName("shelfArrow")
-        self.demo_exit.setMinimumHeight(40)
-        self.demo_exit.setMinimumWidth(85)
-        self.demo_exit.hide()
-        top.addWidget(self.demo_exit)
         self.upload = QPushButton("＋ Add manga")
         self.upload.clicked.connect(self.uploadRequested.emit)
         top.addWidget(self.upload)
@@ -358,19 +285,11 @@ class LibraryPage(QWidget):
             previous.recommendationsFailed.disconnect(self.popular_manga_failed)
             previous.coverReady.disconnect(self.refresh_popular_covers)
         self.catalog = catalog
-        self.popular_enabled = True
         self.recommendations_retry.hide()
-        demo = getattr(catalog, "demo_recommendations", None)
-        recommendations = demo if demo is not None else [title for title in catalog.titles
-                                                        if title.source == "development"]
-        self.recommendations.set_entries((title.id, title.title, title.cover,
-            "Demo recommendation" if demo is not None else "Development sample") for title in recommendations)
+        self.recommendations.set_entries((title.id, title.title, title.cover, "Development sample")
+                                         for title in catalog.titles if title.source == "development")
         self.footer.setText(catalog.label)
         self.recommendations.heading.setText("Recommendations")
-        for button in self.recommender_buttons.values():
-            button.setVisible(self.recommender_enabled and hasattr(catalog, "recommender"))
-        if hasattr(catalog, "recommender"):
-            self.set_recommender(catalog.recommender)
         if hasattr(catalog, "recommendationsFinished"):
             self.recommendations.heading.setText("Recommendations · 인기순")
             self.recommendations.empty.setText("Loading popular manga…")
@@ -380,11 +299,9 @@ class LibraryPage(QWidget):
             catalog.load_recommendations()
 
     def popular_manga_ready(self, titles):
-        if not self.popular_enabled:
-            return
         self.recommendations_retry.hide()
         basis = getattr(self.catalog, "recommendation_basis", "")
-        names = {model: name for model, name, _tip in self.RECOMMENDERS}
+        names = {"lightgcn": "LightGCN", "bipn": "BIPN"}
         if basis in names:
             self.recommendations.heading.setText(f"Recommendations · 맞춤 추천 · {names[basis]}")
             self.recommendations.heading.setToolTip(
@@ -393,46 +310,29 @@ class LibraryPage(QWidget):
         else:
             self.recommendations.heading.setText("Recommendations · 인기순")
             self.recommendations.heading.setToolTip(
-                "AniList's most popular manga; add titles to your library for BIPN picks"
-                if getattr(self.catalog, "recommender", "") == "bipn" else
-                "AniList's most popular manga; rate titles for LightGCN picks based on your ratings")
+                "AniList's most popular manga; add titles to your library for BIPN picks")
         self.recommendations.empty.setText("No popular manga are available in the catalog yet.")
         self.recommendations.set_entries((title.id, title.title, title.cover, "")
                                          for title in titles)
 
-    def set_recommender(self, model):
-        """Check the button of the model in use and mark it, without emitting a change."""
-        for key, name, _tip in self.RECOMMENDERS:
-            button = self.recommender_buttons[key]
-            button.setChecked(key == model)
-            button.setText(f"● {name} · on" if key == model else name)
-
-    def choose_recommender(self, model):
-        current = getattr(self.catalog, "recommender", None)
-        self.set_recommender(model)
-        if model != current:
-            self.recommendations.heading.setText("Recommendations · loading…")
-            self.recommenderChanged.emit(model)
-
     def popular_manga_failed(self, message):
-        if self.popular_enabled:
-            self.recommendations.set_entries([])
-            self.recommendations.empty.setText(message)
-            self.recommendations_retry.show()
+        self.recommendations.set_entries([])
+        self.recommendations.empty.setText(message)
+        self.recommendations_retry.show()
 
     def retry_popular_manga(self):
-        if self.popular_enabled and hasattr(self.catalog, "load_recommendations"):
+        if hasattr(self.catalog, "load_recommendations"):
             self.recommendations_retry.hide()
             self.recommendations.empty.setText("Loading popular manga…")
             self.catalog.load_recommendations()
 
     def refresh_popular_covers(self, manga_id):
         # Covers arrive one by one; the shelf is rebuilt once per burst.
-        if self.popular_enabled and hasattr(self.catalog, "recommendations"):
+        if hasattr(self.catalog, "recommendations"):
             self.popular_refresh_timer.start()
 
     def _show_popular_covers(self):
-        if self.popular_enabled and hasattr(self.catalog, "recommendations"):
+        if hasattr(self.catalog, "recommendations"):
             self.popular_manga_ready(self.catalog.recommendations)
 
     def set_history(self, entries, ratings=None):

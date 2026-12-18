@@ -17,14 +17,11 @@ __pycache__/
 /Client/editor_imports/
 /Client/portable-manifest.json
 
-# Server: local data and trained model files
+# Server: local data, and training checkpoints (they hold AniList user IDs and user vectors)
 /Server/.data/
 /Server/.logs/
 *.pth
-*.f32
 /Server/Collaborative Filtering/*/trained_user.json
-/Server/Collaborative Filtering/BIPN/bipn.json
-/Server/Collaborative Filtering/LightGCN/item_final.json
 
 # Presentation files
 *.pptx

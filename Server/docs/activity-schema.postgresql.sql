@@ -5,11 +5,8 @@ CREATE TABLE IF NOT EXISTS app_profiles (
     user_id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1000000000001) PRIMARY KEY,
     app_id UUID NOT NULL UNIQUE,
     token_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    -- A client's demo library: served like any profile, left out of retraining.
-    demo BOOLEAN NOT NULL DEFAULT false
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-ALTER TABLE app_profiles ADD COLUMN IF NOT EXISTS demo BOOLEAN NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS user_manga_activity (
     user_id BIGINT NOT NULL REFERENCES app_profiles(user_id),

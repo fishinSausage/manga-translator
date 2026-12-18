@@ -14,7 +14,7 @@ from .catalog import MangaTitle
 from .settings import APP
 
 
-RECOMMENDATION_LIMIT = 20  # titles on the Recommendations shelf, in the normal and the demo library
+RECOMMENDATION_LIMIT = 20  # titles on the Recommendations shelf
 
 
 class ServerCatalog(QObject):
@@ -50,7 +50,6 @@ class ServerCatalog(QObject):
         self._recommendations = None
         self._recommended_ids = []
         self._recommendations_loaded = False
-        self.recommender = "bipn"  # the model the shelf asks for: "bipn" or, in demo mode, "lightgcn"
         # The model's name when the server personalized the shelf for this app profile.
         self.recommendation_basis = "popularity"
         self.token = None  # app profile credential; sent only with recommendation requests
@@ -78,7 +77,7 @@ class ServerCatalog(QObject):
         if not self.valid_origin:
             self.recommendationsFailed.emit("Set MANGA_CATALOG_URL to the catalog server address.")
             return
-        reply = self._request("/v1/mangas/recommendations?" + urlencode(dict(limit=RECOMMENDATION_LIMIT, model=self.recommender)),
+        reply = self._request("/v1/mangas/recommendations?" + urlencode(dict(limit=RECOMMENDATION_LIMIT, model="bipn")),
                               self.token if self.personalized else None)
         self._recommendations = reply
         reply.finished.connect(lambda: self._recommendations_done(reply))

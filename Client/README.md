@@ -116,14 +116,13 @@ locally; zero is a valid rating and **Not rated** clears it.
 Reading status and Favorite are also editable on this page.
 The started date is set when a title first gets a status other than Plan to read
 (adding it sets Reading), and the completed date when you choose Completed.
-Choosing Rereading shows **Total rereads**, starting at 1. The normal library
+Choosing Rereading shows **Total rereads**, starting at 1. The library
 syncs these choices, ratings and chapter progress to your catalog server
 under a persistent app profile. The sync message reports whether changes reached
 the server; **Retry sync** sends pending changes again. Changes remain saved
 locally while the server is unavailable and resume on reopening the app.
 Your profile credential is protected by Windows on this account. Keeping the complete
 client folder preserves its identity when moving it on the same Windows account.
-Demo activity stays separate and local.
 Chapters are detected for Japanese manga. Chapter numbers in page file or folder
 names (第12話, 12話, Chapter 12, c012) are used first; otherwise, once a batch is
 translated, short chapter titles such as 第12話 in the recognized Japanese text start
@@ -233,7 +232,7 @@ guess cannot rename a character or change a relationship. Renaming a character a
 renames it in the speech levels. Pages already translated keep the old wording.
 
 Glossaries are stored per title under `output/native-app/glossaries/<manga id>.json`
-(demo titles under the demo library) and are kept when a batch or title is removed.
+and are kept when a batch or title is removed.
 There is no editor; delete a title's file to start its glossary again. Translation
 caching is off while a glossary is used, because the glossary changes between pages.
 
@@ -261,43 +260,6 @@ text. Unreadable outside-bubble text is not retried.
 When a side column at least 3× taller than wide is detected as a speech bubble but its
 segmentation covers under 70% of its height, the whole detected box is cleaned and used
 for the translation, instead of only the segmented top.
-
-## Demo mode
-
-On the library screen, click **Demo mode** to open your separate demo library.
-The first time, it fills its History with a sample: 14 well-known
-titles with invented scores and dates, all marked Reading (Kingdom and Chainsaw Man
-are unrated). Each title has one batch of three
-dummy pages drawn by the app, marked "Dummy image"; they are not real manga
-pages. The sample is added only once, and only to an empty demo library, so
-titles you delete stay deleted. Use the normal server title search to upload and
-translate your own images.
-
-With the catalog server, the demo library syncs under one shared demo profile,
-the same on every computer: its ID and credential are built into the client, so
-this PC and a laptop with a copy of the client show the same demo recommendations.
-Each computer (and each server address) sends the sample once in full, with its
-exact 0–100 scores and Reading status. A sample rating you changed is sent with your value. The Recommendations
-shelf leaves out the titles in the demo History. Your normal profile never receives demo activity, and retraining
-leaves demo profiles out. Without the server, demo activity stays on this
-computer and the shelf is hidden. Demo work, ratings and reading folders persist between sessions under
-`output/native-app/demo/workspace/`, including translated run files.
-
-The entry button disappears while demo is open. **Exit demo** returns to your
-real library and active batch. Demo uses the existing translation settings and
-pipeline; clicking Translate runs a normal translation request. Search requires
-the catalog server. There is no automatic sample data or reset on reopening.
-
-You can switch between your library and the demo while a batch is translating.
-The translation keeps going in the background and saves to the library it
-belongs to; the button back to that library shows its progress (for example
-**Exit demo · translating 3/10**). Only one translation runs at a time, so
-Translate in the other library waits until it finishes. Return to its library to
-see the pages or abort it. Switching waits while a translation is aborting or a
-ZIP is being saved, and closing the app stops both libraries' translations.
-
-Demo checks run from this folder with
-`.\runtime\python.exe -B -m unittest discover -s tests -p test_demo_mode.py -v`.
 
 ## Server catalog
 
@@ -350,18 +312,12 @@ profile credential; with an empty History it does not, and the shelf shows
 Your library always uses
 the [BIPN model](../Server/README.md#bipn-recommendations) (top 3 behaviors), which
 picks from any title in your library and also reads statuses, scores, progress and
-dates. The shelf is one scrolling row; in demo mode it spreads out into 2 rows of
-10 that fit the window width. In demo mode, **LightGCN** and **BIPN** buttons at the top of the library
-switch the demo's model; the one in use is highlighted and reads
-**● LightGCN · on** or **● BIPN · on**. The demo's choice is saved in the settings
-(BIPN by default) and the shelf reloads when you switch. LightGCN needs liked
-titles among the synced ratings and uses its
-[LightGCN model](../Server/README.md#lightgcn-recommendations). Model picks are
-labeled **맞춤 추천 · LightGCN** or **맞춤 추천 · BIPN**. Otherwise the shelf shows **인기순**, a separately
+dates. The shelf is one scrolling row. Model picks are
+labeled **맞춤 추천 · BIPN**. Otherwise the shelf shows **인기순**, a separately
 refreshed AniList top-100 snapshot matched to the server's catalog (see
 [the refresh command](../Server/README.md#import)). The shelf loads again after a
 changed rating or a newly listed title syncs. Covers use the same cache as title
-search. Demo mode hides the shelf. If loading fails, start the catalog server and
+search. If loading fails, start the catalog server and
 click **Retry** on the shelf.
 `catalog/development.json` and its fictional covers remain explicit offline test
 fixtures; the running client does not use them as a fallback.
@@ -369,16 +325,3 @@ fixtures; the running client does not use them as a fallback.
 Settings, caches, saved batches, previews and outputs are under
 `output/`. Image paths
 selected by the user are read as inputs; processing creates its own source copies.
-
-## Checks
-
-From this folder, run:
-
-```powershell
-$env:QT_QPA_PLATFORM = 'offscreen'
-.\runtime\python.exe -B -m unittest discover -s tests -v
-```
-
-Tests use temporary workspaces, a local HTTP fixture and a fake translation worker.
-They make no model requests and do not load GPU models.
-

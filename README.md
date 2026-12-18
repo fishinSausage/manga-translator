@@ -26,5 +26,6 @@ license or private content:
 - `Client/runtime`, `Client/models` and `Client/fonts`: Python with its packages, model weights and fonts
 - `Client/vendor`: third-party cleanup code, including code from
   [manga-image-translator](https://github.com/zyddnys/manga-image-translator) (GPL-3.0), and Hi-SAM
-- the trained recommendation model files in `Server/Collaborative Filtering`
+- the training checkpoints (`.pth`) of the recommendation models, which hold per-user data;
+  the title weights the server reads are included
 - saved settings, your images and passwords

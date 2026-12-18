@@ -5,10 +5,7 @@ the mean of layers 0..K) and the layer-0 title embeddings (item_embedding) as
 raw little-endian float32 rows, and the AniList title IDs of those rows as JSON. Run it with a Python that has torch, such as
 the client's runtime:
 
-    ..\\Client\\runtime\\python.exe scripts/export_lightgcn.py --user <AniList user ID>
-
---user also writes that trained AniList user's own ranking (their learned user vector, not a
-fold-in), which the API serves to demo profiles.
+    ..\\Client\\runtime\\python.exe scripts/export_lightgcn.py
 """
 import argparse
 import json
@@ -17,12 +14,12 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from recommendations import LAYER0_FILE, MODEL_DIRECTORY, ROWS_FILE, TITLES_FILE, TRAINED_COUNT, TRAINED_USER_FILE
+from recommendations import LAYER0_FILE, MODEL_DIRECTORY, ROWS_FILE, TITLES_FILE
 
 RUN = MODEL_DIRECTORY / 'lambda0.001_layers3.pth'
 
 
-def export(run, directory, user=None):
+def export(run, directory):
     import torch
 
     # weights_only refuses pickled code; the run holds only tensors and numbers.
@@ -37,15 +34,6 @@ def export(run, directory, user=None):
     files = [(ROWS_FILE, rows.numpy().astype('<f4').tobytes()),
              (LAYER0_FILE, layer0.numpy().astype('<f4').tobytes()),
              (TITLES_FILE, json.dumps(meta).encode())]
-    if user is not None:
-        users = [int(value) for value in saved['user_ids']]
-        if user not in users:
-            raise ValueError(f'AniList user {user} is not in {run.name}')
-        # The trained model's own score: the user's final embedding against every title's.
-        scores = saved['item_final'].double() @ saved['user_final'][users.index(user)].double()
-        order = torch.argsort(scores, descending=True, stable=True)[:TRAINED_COUNT].tolist()
-        files.append((TRAINED_USER_FILE, json.dumps(dict(source=run.name, anilist_user=user,
-                                                         ranking=[ids[k] for k in order])).encode()))
     for name, content in files:
         path = Path(directory) / name
         temporary = path.with_suffix(path.suffix + '.tmp')
@@ -58,9 +46,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--run', type=Path, default=RUN)
     parser.add_argument('--output', type=Path, default=MODEL_DIRECTORY)
-    parser.add_argument('--user', type=int, help="also write this trained AniList user's ranking")
     args = parser.parse_args(argv)
-    titles, dimensions = export(args.run, args.output, args.user)
+    titles, dimensions = export(args.run, args.output)
     print(f'Exported {titles} titles x {dimensions} dimensions to {args.output}')
     return 0
 
