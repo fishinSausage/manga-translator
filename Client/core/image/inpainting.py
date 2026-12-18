@@ -1,5 +1,10 @@
+# Modified from meangrinch/MangaTranslator v1.20.2 (Apache-2.0).
 import math
-from typing import Dict, Optional, Tuple
+import shutil
+import secrets
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -8,15 +13,11 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 from core.caching import get_cache
+from core.inspection import emit_inspection, inspection_enabled
+from core.config import DEFAULT_FLUX_KLEIN_PROMPT, DEFAULT_FLUX_KONTEXT_PROMPT
 from core.device import empty_cache, get_best_device, get_best_dtype
 from core.ml.model_manager import get_model_manager
-from core.ml.sdcpp_server import pil_to_base64_png, run_image_job
-from utils.exceptions import ModelError
 from utils.logging import log_message
-from utils.model_metadata import (
-    flux_sdcpp_quant_default,
-    flux_sdcpp_text_encoder_default,
-)
 
 # Blur Parameters
 BLUR_SCALE_FACTOR = (
@@ -29,6 +30,43 @@ MAX_BLUR_RADIUS = 10  # Maximum blur radius in pixels
 FLUX_GUIDANCE_SCALE = 2.5  # Flux Kontext guidance scale
 CONTEXT_PADDING_RATIO = 0.5  # Context padding is 50% of detection size
 MAX_CONTEXT_PADDING = 80  # Context padding capped at 80 pixels
+
+
+def _capture_flux_input(model, image, mask, bbox, seed, cached=False, **metadata):
+    """Capture actual inference input and final blend mask only when observing."""
+    if not inspection_enabled():
+        return None
+    request_id = uuid.uuid4().hex
+    mask_array = mask.detach().float().cpu().numpy().squeeze()
+    mask_image = Image.fromarray(np.rint(np.clip(mask_array, 0, 1) * 255).astype(np.uint8))
+    emit_inspection("flux_input", request_id=request_id, model=model, image=image,
+                    mask=mask_image, bbox=bbox, seed=seed, cached=cached, **metadata)
+    return request_id
+
+
+def _capture_flux_output(request_id, image, cached=False):
+    if request_id is not None:
+        emit_inspection("flux_output", request_id=request_id, image=image, cached=cached)
+
+# Luminance correction is only allowed when the Flux edge visibly disagrees
+# with the untouched pixels immediately outside the inpaint mask.
+EDGE_LUMINANCE_TRIGGER_DELTA = 3.0
+EDGE_LUMINANCE_MIN_IMPROVEMENT = 0.2
+EDGE_LUMINANCE_MIN_EDGE_PIXELS = 1
+EDGE_LUMINANCE_SAMPLE_INSET = 1
+EDGE_LUMINANCE_EVAL_INSET = 3
+EDGE_LUMINANCE_EVAL_RADIUS = 2
+EDGE_LUMINANCE_INSIDE_TRIM_PERCENT = 20.0
+EDGE_LUMINANCE_INSIDE_SCORE_WEIGHT = 2.0
+EDGE_LUMINANCE_INSIDE_WORSEN_TOLERANCE = 0.25
+EDGE_LUMINANCE_MAX_FINAL_EDGE_DELTA = 5.0
+EDGE_LUMINANCE_INSIDE_MAX_SOURCE_DIFF = 35.0
+EDGE_LUMINANCE_INSIDE_BOUNDARY_BAND = 4
+EDGE_LUMINANCE_INSIDE_BOUNDARY_TOLERANCE = 40.0
+EDGE_LUMINANCE_INSIDE_MIN_PIXELS = 32
+EDGE_LUMINANCE_INSIDE_MIN_VALID_RATIO = 0.02
+EDGE_LUMINANCE_EXTREME_LOW = 6
+EDGE_LUMINANCE_EXTREME_HIGH = 249
 
 
 def _prompt_value_to_cpu(value):
@@ -85,6 +123,16 @@ def _flux_prompt_kwargs(
     return kwargs
 
 
+def _resolve_flux_seed(seed: int) -> tuple[int, bool]:
+    try:
+        seed_int = int(seed)
+    except (TypeError, ValueError):
+        seed_int = 1
+    if seed_int < 0:
+        return secrets.randbelow(2**63), True
+    return seed_int % (2**63), False
+
+
 class FluxKontextInpainter:
     """Inpainter using Flux Kontext models for text removal."""
 
@@ -95,10 +143,9 @@ class FluxKontextInpainter:
         num_inference_steps: int = 8,
         residual_diff_threshold: float = 0.15,
         backend: str = "nunchaku",
+        cpu_offload: bool = True,
         low_vram: bool = False,
-        sdcpp_cache_mode: str = "none",
-        sdcpp_diffusion_quant: str = "",
-        sdcpp_text_encoder_quant: str = "",
+        prompt: str = DEFAULT_FLUX_KONTEXT_PROMPT,
     ):
         """Initialize the Flux Kontext Inpaint class.
 
@@ -107,31 +154,19 @@ class FluxKontextInpainter:
             huggingface_token: HuggingFace token for model downloads (Nunchaku only).
             num_inference_steps: Number of denoising steps for inference.
             residual_diff_threshold: Residual diff threshold for Flux caching (Nunchaku only).
-            backend: "nunchaku" (CUDA + Nunchaku + HF token), "sdnq", or "sdcpp".
-            low_vram: If True, use sequential CPU offload for SDNQ.
-            sdcpp_cache_mode: sd.cpp cache mode to use when backend is "sdcpp".
-            sdcpp_diffusion_quant: Flux sd.cpp diffusion model quant.
-            sdcpp_text_encoder_quant: Flux sd.cpp T5 text encoder quant.
+            backend: 'nunchaku' (CUDA + Nunchaku + HF token) or 'sdnq' (cross-platform).
+            cpu_offload: If True, keep model weights in system RAM when supported.
+            low_vram: If True, request the lowest-VRAM offload mode.
+            prompt: Text instruction used for Flux Kontext inpainting.
         """
         self.DEVICE = device if device is not None else get_best_device()
         self.DTYPE = get_best_dtype(self.DEVICE)
         self.huggingface_token = huggingface_token
         self.num_inference_steps = num_inference_steps
         self.residual_diff_threshold = residual_diff_threshold
-        self.backend = backend.lower()
-        if self.backend not in ("nunchaku", "sdnq", "sdcpp"):
-            raise ValueError(
-                f"Invalid Kontext backend '{backend}'. "
-                "Must be 'nunchaku', 'sdnq', or 'sdcpp'."
-            )
+        self.backend = backend
+        self.cpu_offload = cpu_offload
         self.low_vram = low_vram
-        self.sdcpp_cache_mode = sdcpp_cache_mode
-        self.sdcpp_diffusion_quant = sdcpp_diffusion_quant or flux_sdcpp_quant_default(
-            "flux_kontext", "diffusion_model"
-        )
-        self.sdcpp_text_encoder_quant = (
-            sdcpp_text_encoder_quant or flux_sdcpp_text_encoder_default("flux_kontext")
-        )
         self.manager = get_model_manager()
         self.cache = get_cache()
 
@@ -159,13 +194,12 @@ class FluxKontextInpainter:
         self.pipeline = None
         self.transformer = None
         self.text_encoder_2 = None
-        self.sdcpp_assets = None
         self._prompt_embeds_cpu = None
         self._pooled_prompt_embeds_cpu = None
 
         # Fixed parameters optimized for text removal
         self.guidance_scale = FLUX_GUIDANCE_SCALE
-        self.prompt = "Remove all text."
+        self.prompt = (prompt or "").strip() or DEFAULT_FLUX_KONTEXT_PROMPT
         self.context_padding_ratio = CONTEXT_PADDING_RATIO
         self.max_context_padding = MAX_CONTEXT_PADDING
 
@@ -174,36 +208,29 @@ class FluxKontextInpainter:
         if self.pipeline is not None:
             return
 
-        if self.huggingface_token:
-            self.manager.set_flux_hf_token(self.huggingface_token)
-
         if self.backend == "sdnq":
             # SDNQ: cross-platform, no token required
             self.pipeline = self.manager.load_flux_kontext_sdnq(
+                cpu_offload=self.cpu_offload,
                 low_vram=self.low_vram,
                 verbose=True,
             )
-            # SDNQ uses CPU offload, no separate transformer/text_encoder management
-            self.transformer = None
-            self.text_encoder_2 = None
-        elif self.backend == "sdcpp":
-            self.sdcpp_assets = self.manager.ensure_flux_sdcpp_server(
-                "flux_kontext",
-                cache_mode=self.sdcpp_cache_mode,
-                diffusion_quant=self.sdcpp_diffusion_quant,
-                text_encoder_quant=self.sdcpp_text_encoder_quant,
-                num_inference_steps=self.num_inference_steps,
-                verbose=True,
-            )
-            self.pipeline = self.sdcpp_assets
+            # SDNQ owns its transformer/text encoder through the pipeline.
             self.transformer = None
             self.text_encoder_2 = None
         else:
             # Nunchaku: CUDA-only, requires token
+            if self.huggingface_token:
+                self.manager.set_flux_hf_token(self.huggingface_token)
+
             self.manager.set_flux_residual_diff_threshold(self.residual_diff_threshold)
 
             self.transformer, self.text_encoder_2, self.pipeline = (
-                self.manager.load_flux_models()
+                self.manager.load_flux_models(
+                    cpu_offload=self.cpu_offload,
+                    low_vram=self.low_vram,
+                    verbose=True,
+                )
             )
 
     def unload_models(self):
@@ -211,16 +238,13 @@ class FluxKontextInpainter:
         self.pipeline = None
         self.transformer = None
         self.text_encoder_2 = None
-        self.sdcpp_assets = None
         self._prompt_embeds_cpu = None
         self._pooled_prompt_embeds_cpu = None
 
         if self.backend == "sdnq":
             self.manager.unload_flux_kontext_sdnq_models()
-        elif self.backend == "nunchaku":
+        else:
             self.manager.unload_flux_kontext_models()
-        elif self.backend == "sdcpp":
-            self.manager.shutdown_sdcpp_server("flux_kontext")
 
     def _get_prompt_embeddings(self, device: torch.device, verbose: bool = False):
         if self._prompt_embeds_cpu is None:
@@ -236,41 +260,6 @@ class FluxKontextInpainter:
         return (
             _prompt_value_to_device(self._prompt_embeds_cpu, device),
             _prompt_value_to_device(self._pooled_prompt_embeds_cpu, device),
-        )
-
-    def _run_sdcpp_inference(
-        self,
-        image_pil: Image.Image,
-        width: int,
-        height: int,
-        seed: int,
-        verbose: bool = False,
-    ) -> Image.Image:
-        if self.sdcpp_assets is None:
-            raise ModelError("Flux.1 Kontext sd.cpp server is not loaded.")
-
-        payload = {
-            "prompt": self.prompt,
-            "negative_prompt": "",
-            "width": int(width),
-            "height": int(height),
-            "seed": int(seed),
-            "batch_count": 1,
-            "ref_images": [pil_to_base64_png(image_pil)],
-            "sample_params": {
-                "sample_method": "euler",
-                "sample_steps": int(self.num_inference_steps),
-                "guidance": {
-                    "txt_cfg": 1.0,
-                    "img_cfg": 1.0,
-                    "distilled_guidance": float(self.guidance_scale),
-                },
-            },
-            "output_format": "png",
-            "output_compression": 100,
-        }
-        return run_image_job(
-            self.sdcpp_assets, payload, verbose=verbose, timeout_sec=900
         )
 
     def convert_mask_to_tensor(self, mask_np):
@@ -642,6 +631,7 @@ class FluxKontextInpainter:
         ocr_params: Optional[Dict] = None,
         strict_mask_clipping: bool = False,
         composite_clip_bbox: Optional[Tuple[int, int, int, int]] = None,
+        luminance_match_masks: Optional[List[np.ndarray]] = None,
     ) -> Image.Image:
         """Inpaint a specific mask region in the image.
 
@@ -655,6 +645,8 @@ class FluxKontextInpainter:
                 original mask extent (no bleed from padding/blur)
             composite_clip_bbox: Optional (x1, y1, x2, y2) bbox to clip the final
                 composite mask to, in original image coordinates.
+            luminance_match_masks: Accepted for grouped Flux API compatibility.
+                Flux Kontext/Nunchaku does not apply per-region luminance matching.
 
         Returns:
             PIL.Image: The inpainted image
@@ -665,6 +657,14 @@ class FluxKontextInpainter:
 
         if not np.any(mask_np):
             return image_pil
+
+        generator_seed, random_seed_requested = _resolve_flux_seed(seed)
+        cache_seed = -1 if random_seed_requested else generator_seed
+        if random_seed_requested:
+            log_message(
+                f"  - Random Flux seed selected: {generator_seed}",
+                verbose=verbose,
+            )
 
         log_message(
             "  - Computing optimized mask bounding box with blur and aspect ratio...",
@@ -782,12 +782,7 @@ class FluxKontextInpainter:
             "bbox": (x, y, width, height),
             "padding": padding,
             "blur": blur_radius,
-            "backend": self.backend,
         }
-        if self.backend == "sdcpp":
-            cache_params["sdcpp_cache"] = self.sdcpp_cache_mode
-            cache_params["sdcpp_diffusion_quant"] = self.sdcpp_diffusion_quant
-            cache_params["sdcpp_text_encoder_quant"] = self.sdcpp_text_encoder_quant
         if strict_mask_clipping:
             cache_params["strict_clip"] = True
         if composite_clip_bbox is not None:
@@ -797,7 +792,7 @@ class FluxKontextInpainter:
 
         cache_key = None
         cached_patch = None
-        if self.cache.should_use_inpaint_cache(seed):
+        if self.cache.should_use_inpaint_cache(cache_seed):
             # Downsample mask signature to reduce sensitivity to minor jitter
             if mask_crop_np.size > 0:
                 sig_h = min(64, max(4, mask_crop_np.shape[0]))
@@ -817,7 +812,7 @@ class FluxKontextInpainter:
             cache_key = self.cache.get_inpaint_cache_key(
                 image_cropped_pil,
                 mask_sig_np,
-                seed,
+                cache_seed,
                 self.num_inference_steps,
                 self.residual_diff_threshold,
                 self.guidance_scale,
@@ -831,6 +826,15 @@ class FluxKontextInpainter:
         patch_pil = cached_patch
 
         if patch_pil is None:
+            self.load_models()
+
+            if self.pipeline is None:
+                log_message(
+                    "Warning: Flux Kontext pipeline not available. Skipping inpainting.",
+                    always_print=True,
+                )
+                return image_pil
+
             image_scaled_for_inference_pil = self.flux_kontext_image_scale(
                 image_cropped_pil
             )
@@ -844,30 +848,19 @@ class FluxKontextInpainter:
             log_message("  - Running inference...", verbose=verbose)
 
             required_area = inference_width * inference_height
+            diagnostic_id = _capture_flux_input(
+                f"Flux Kontext ({self.backend})", image_scaled_for_inference_pil,
+                mask_for_composite, (x, y, x + width, y + height), generator_seed,
+            )
 
             # CPU offload moves weights between devices; serialize access across threads
             with self.manager.flux_inference_lock:
-                self.load_models()
-
-                if self.pipeline is None:
-                    log_message(
-                        "Warning: Flux Kontext pipeline not available. Skipping inpainting.",
-                        always_print=True,
-                    )
-                    return image_pil
-
-                if self.backend == "sdcpp":
-                    generated_patch_pil = self._run_sdcpp_inference(
-                        image_scaled_for_inference_pil,
-                        inference_width,
-                        inference_height,
-                        seed,
-                        verbose=verbose,
-                    )
-                elif self.backend == "sdnq":
+                if self.backend == "sdnq":
                     with torch.inference_mode():
                         gen_device = "cpu" if self.low_vram else self.DEVICE
-                        gen = torch.Generator(device=gen_device).manual_seed(seed)
+                        gen = torch.Generator(device=gen_device).manual_seed(
+                            generator_seed
+                        )
                         prompt_device = _pipeline_execution_device(
                             self.pipeline, self.DEVICE
                         )
@@ -899,6 +892,7 @@ class FluxKontextInpainter:
                             )
                         )
                 else:
+                    nunchaku_cpu_offload = self.cpu_offload
                     should_encode_prompt = self._prompt_embeds_cpu is None
                     if should_encode_prompt:
                         self.pipeline.text_encoder_2.to(self.DEVICE)
@@ -907,14 +901,16 @@ class FluxKontextInpainter:
                         self.DEVICE, verbose=verbose
                     )
 
-                    if should_encode_prompt:
+                    if should_encode_prompt and nunchaku_cpu_offload:
                         self.pipeline.text_encoder_2.to("cpu")
                         empty_cache(self.DEVICE)
 
                     self.pipeline.transformer.to(self.DEVICE)
 
                     with torch.inference_mode():
-                        gen = torch.Generator(device=self.DEVICE).manual_seed(seed)
+                        gen = torch.Generator(device=self.DEVICE).manual_seed(
+                            generator_seed
+                        )
                         out = self.pipeline(
                             **_flux_prompt_kwargs(prompt_embeds, pooled_prompt_embeds),
                             image=image_scaled_for_inference_pil,
@@ -940,12 +936,21 @@ class FluxKontextInpainter:
                             )
                         )
 
-                    self.pipeline.transformer.to("cpu")
-                    empty_cache(self.DEVICE)
+                    if nunchaku_cpu_offload:
+                        self.pipeline.transformer.to("cpu")
+                        empty_cache(self.DEVICE)
 
+            _capture_flux_output(diagnostic_id, generated_patch_pil)
             patch_pil = generated_patch_pil.resize(
                 (width, height), Image.Resampling.LANCZOS
             )
+
+        if cached_patch is not None:
+            diagnostic_id = _capture_flux_input(
+                f"Flux Kontext ({self.backend})", image_cropped_pil, mask_for_composite,
+                (x, y, x + width, y + height), generator_seed, cached=True,
+            )
+            _capture_flux_output(diagnostic_id, cached_patch, cached=True)
 
         dest_tensor = torch.from_numpy(
             np.asarray(image_pil, dtype=np.float32) / 255.0
@@ -968,7 +973,7 @@ class FluxKontextInpainter:
         )
 
         if (
-            self.cache.should_use_inpaint_cache(seed)
+            self.cache.should_use_inpaint_cache(cache_seed)
             and cache_key is not None
             and cached_patch is None
         ):
@@ -988,18 +993,14 @@ class FluxKleinInpainter:
     KLEIN_MAX_STEPS = 12  # Max steps for Klein models
     KLEIN_DEFAULT_STEPS = 4  # Recommended default
     KLEIN_GUIDANCE_SCALE = 1.0  # Fixed CFG for Klein
-    KLEIN_PROMPT = (
-        "Remove all text. Preserve all character line art, screentones, panel borders, "
-        "and background details exactly as they appear. Maintain the original "
-        "contrast and shading, ensuring character expressions and environmental textures "
-        "remain unchanged while leaving the text areas completely blank."
-    )
+    KLEIN_PROMPT = DEFAULT_FLUX_KLEIN_PROMPT
 
     # Resolution constraints: 64x64 to 2048x2048, multiple of 16
     MIN_RESOLUTION = 64
     MAX_RESOLUTION = 2048
     RESOLUTION_MULTIPLE = 16
     MAX_INFERENCE_PIXELS = 4_000_000
+    MAX_INFERENCE_ASPECT_RATIO = 8
     KLEIN_PADDING_MULTIPLIER = 2.0  # Double padding vs Kontext for more context
 
     def __init__(
@@ -1008,14 +1009,15 @@ class FluxKleinInpainter:
         device: Optional[torch.device] = None,
         huggingface_token: str = "",
         num_inference_steps: int = 4,
+        cpu_offload: bool = True,
         low_vram: bool = False,
         luminance_correction: bool = True,
         upscale_small_crops: bool = True,
-        backend: str = "sdnq",
-        sdcpp_cache_mode: str = "none",
-        sdcpp_diffusion_quant: str = "",
-        sdcpp_text_encoder_quant: str = "",
         verbose: bool = False,
+        prompt: str = DEFAULT_FLUX_KLEIN_PROMPT,
+        quality_retry=None,
+        retry_cancel_check=None,
+        quality_repair=None,
     ):
         """Initialize the Flux Klein Inpainter.
 
@@ -1024,38 +1026,27 @@ class FluxKleinInpainter:
             device: PyTorch device to use. Auto-detects if None.
             huggingface_token: HuggingFace token (required for 9B gated repo).
             num_inference_steps: Number of denoising steps (1-12, default: 4).
-            low_vram: If True, use sequential CPU offload for SDNQ.
+            cpu_offload: If True, keep most model weights in system RAM.
+            low_vram: If True, use sequential CPU offload (slower but lower VRAM).
             luminance_correction: If True, match patch luminance to surrounding context.
             upscale_small_crops: If True, scale small crops to ~1MP before inference.
-            backend: "sdnq" for Diffusers/SDNQ or "sdcpp" for stable-diffusion.cpp.
-            sdcpp_cache_mode: sd.cpp cache mode to use when backend is "sdcpp".
-            sdcpp_diffusion_quant: Flux sd.cpp diffusion model quant.
-            sdcpp_text_encoder_quant: Flux sd.cpp Qwen text encoder quant.
             verbose: Whether to print verbose logging.
+            prompt: Text instruction used for Flux Klein inpainting.
         """
         self.variant = variant.lower()
         if self.variant not in ("9b", "4b"):
             raise ValueError(f"Invalid variant '{variant}'. Must be '9b' or '4b'.")
 
-        self.backend = backend.lower()
-        if self.backend not in ("sdnq", "sdcpp"):
-            raise ValueError(
-                f"Invalid Klein backend '{backend}'. Must be 'sdnq' or 'sdcpp'."
-            )
-
         self.num_inference_steps = num_inference_steps
+        self.cpu_offload = cpu_offload
         self.low_vram = low_vram
         self.luminance_correction = luminance_correction
         self.upscale_small_crops = upscale_small_crops
-        self.sdcpp_cache_mode = sdcpp_cache_mode
-        _model_key = f"flux_klein_{self.variant}"
-        self.sdcpp_diffusion_quant = sdcpp_diffusion_quant or flux_sdcpp_quant_default(
-            _model_key, "diffusion_model"
-        )
-        self.sdcpp_text_encoder_quant = (
-            sdcpp_text_encoder_quant or flux_sdcpp_text_encoder_default(_model_key)
-        )
         self.verbose = verbose
+        self.prompt = (prompt or "").strip() or self.KLEIN_PROMPT
+        self.quality_retry = quality_retry
+        self.quality_repair = quality_repair
+        self.retry_cancel_check = retry_cancel_check
 
         self.DEVICE = device if device is not None else get_best_device()
         self.DTYPE = get_best_dtype(self.DEVICE)
@@ -1063,7 +1054,6 @@ class FluxKleinInpainter:
         self.manager = get_model_manager()
         self.cache = get_cache()
         self.pipeline = None
-        self.sdcpp_assets = None
         self._prompt_embeds_cpu = None
         self._pooled_prompt_embeds_cpu = None
 
@@ -1075,43 +1065,31 @@ class FluxKleinInpainter:
         if self.huggingface_token:
             self.manager.set_flux_hf_token(self.huggingface_token)
 
-        if self.backend == "sdcpp":
-            self.sdcpp_assets = self.manager.ensure_flux_sdcpp_server(
-                f"flux_klein_{self.variant}",
-                cache_mode=self.sdcpp_cache_mode,
-                diffusion_quant=self.sdcpp_diffusion_quant,
-                text_encoder_quant=self.sdcpp_text_encoder_quant,
-                num_inference_steps=self.num_inference_steps,
-                verbose=self.verbose,
-            )
-            self.pipeline = self.sdcpp_assets
-            return
-
         if self.variant == "9b":
             self.pipeline = self.manager.load_flux_klein_9b(
-                low_vram=self.low_vram, verbose=self.verbose
+                cpu_offload=self.cpu_offload,
+                low_vram=self.low_vram,
+                verbose=self.verbose,
             )
         else:
             self.pipeline = self.manager.load_flux_klein_4b(
-                low_vram=self.low_vram, verbose=self.verbose
+                cpu_offload=self.cpu_offload,
+                low_vram=self.low_vram,
+                verbose=self.verbose,
             )
 
     def unload_models(self):
         """Unload Flux.2 Klein models via model manager to free up memory."""
         self.pipeline = None
-        self.sdcpp_assets = None
         self._prompt_embeds_cpu = None
         self._pooled_prompt_embeds_cpu = None
-        if self.backend == "sdcpp":
-            self.manager.shutdown_sdcpp_server(f"flux_klein_{self.variant}")
-        else:
-            self.manager.unload_flux_klein_models()
+        self.manager.unload_flux_klein_models()
 
     def _get_prompt_embeddings(self, device: torch.device, verbose: bool = False):
         if self._prompt_embeds_cpu is None:
             log_message("  - Encoding Flux.2 Klein prompt embeddings", verbose=verbose)
             prompt_embeds, pooled_prompt_embeds = _encode_flux_prompt(
-                self.pipeline, self.KLEIN_PROMPT, device
+                self.pipeline, self.prompt, device
             )
             self._prompt_embeds_cpu = _prompt_value_to_cpu(prompt_embeds)
             self._pooled_prompt_embeds_cpu = _prompt_value_to_cpu(pooled_prompt_embeds)
@@ -1122,6 +1100,93 @@ class FluxKleinInpainter:
             _prompt_value_to_device(self._prompt_embeds_cpu, device),
             _prompt_value_to_device(self._pooled_prompt_embeds_cpu, device),
         )
+
+    def _generate_klein_patch(self, inference_image, mask, bbox, seed, target_size, verbose=False, source_crop=None,
+                              crop_metadata=None):
+        """Compare seeds against the same input; optionally repair failures first."""
+        # Glyph wrappers enter here directly, without the base inpaint_mask's
+        # eager load. Each page needs its own reference to the shared pipeline.
+        if self.retry_cancel_check:
+            self.retry_cancel_check()
+        if self.pipeline is None:
+            self.load_models()
+        if self.pipeline is None:
+            raise RuntimeError(f"Flux Klein {self.variant.upper()} pipeline unavailable after loading")
+        from core.image.klein_quality import candidate_rank, score_klein_context
+        policy = self.quality_retry
+        retrying = policy is not None and policy.enabled
+        repairing = self.quality_repair is not None and self.quality_repair.enabled
+        scoring = retrying or repairing
+        if repairing and policy is None:
+            from core.image.klein_quality import KleinRetryPolicy
+            policy = KleinRetryPolicy(enabled=False, selection="color_first")
+        attempts = 1 + int(policy.max_retries) if retrying else 1
+        region_id = uuid.uuid4().hex if scoring else None
+        original = (source_crop if repairing and source_crop is not None
+                    else inference_image.resize(target_size, Image.Resampling.LANCZOS))
+        replacement = mask.detach().cpu().numpy().squeeze() > 0
+        session = None
+        if repairing:
+            from core.image.klein_repair import RepairSession
+            session = RepairSession(inference_image, original, replacement, policy, self.quality_repair,
+                                    self.DEVICE, self.manager.flux_inference_lock, self.retry_cancel_check)
+        best = None
+        selection_reason = "single attempt"
+        for attempt in range(attempts):
+            if self.retry_cancel_check:
+                self.retry_cancel_check()
+            actual_seed = (seed + attempt) % (2**63)
+            metadata = dict(quality_region=region_id, quality_attempt=attempt) if scoring else {}
+            metadata.update(crop_metadata or {})
+            request_id = _capture_flux_input(f"Flux Klein {self.variant}", inference_image,
+                                            mask, bbox, actual_seed, **metadata)
+            with self.manager.flux_inference_lock, torch.inference_mode():
+                gen = torch.Generator(device=self.DEVICE).manual_seed(actual_seed)
+                prompt_device = _pipeline_execution_device(self.pipeline, self.DEVICE)
+                prompt_embeds, pooled_prompt_embeds = self._get_prompt_embeddings(
+                    prompt_device, verbose=verbose or self.verbose)
+                out = self.pipeline(
+                    **_flux_prompt_kwargs(prompt_embeds, pooled_prompt_embeds, include_pooled=False),
+                    image=inference_image, height=inference_image.height, width=inference_image.width,
+                    guidance_scale=self.KLEIN_GUIDANCE_SCALE,
+                    num_inference_steps=self.num_inference_steps, generator=gen)
+                raw = out.images[0]
+                _capture_flux_output(request_id, raw)
+            patch = raw if raw.size == target_size else raw.resize(target_size, Image.Resampling.LANCZOS)
+            metrics = score_klein_context(original, patch, replacement, policy) if scoring else None
+            if scoring:
+                emit_inspection("klein_quality", request_id=request_id, metrics=metrics)
+            score = candidate_rank(metrics, policy) if metrics else (0.,)
+            if best is None or score < best[0]:
+                best = (score, patch, request_id, metrics, False)
+            if not scoring or metrics["passed"] or not metrics["available"]:
+                best = (score, patch, request_id, metrics, False)
+                selection_reason = ("scoring unavailable" if metrics and not metrics["available"]
+                                    else "passed" if scoring else "single attempt")
+                break
+            if session is not None:
+                repaired, report, images = session.repair(patch)
+                if repaired is not None:
+                    after = score_klein_context(original, repaired, replacement, policy)
+                    after["edge_passed"] = after["passed"]
+                    after["passed"] = after["passed"] and report["pixels_after"]["passed"]
+                    report["quality_after"] = after
+                    repaired_score = candidate_rank(after, policy)
+                    if best is None or repaired_score < best[0]:
+                        best = (repaired_score, repaired, request_id, after, True)
+                    if after["passed"]:
+                        best = (repaired_score, repaired, request_id, after, True)
+                        selection_reason = "passed after SAM repair"
+                emit_inspection("klein_repair", request_id=request_id, report=report, images=images)
+                if repaired is not None and report["quality_after"]["passed"]:
+                    break
+            selection_reason = "retry limit reached; kept best"
+        if scoring:
+            emit_inspection("klein_retry_selected", request_id=best[2], quality_region=region_id,
+                            reason=selection_reason, warning=not best[3]["passed"],
+                            unavailable=not best[3]["available"], selected_variant="repaired" if best[4] else "raw",
+                            selected_quality=best[3], selection=policy.selection)
+        return best[1], best[2], best[4]
 
     def _quantize_dimension(self, dim: int) -> int:
         """Quantize dimension to be a multiple of RESOLUTION_MULTIPLE within allowed range."""
@@ -1164,6 +1229,20 @@ class FluxKleinInpainter:
 
         return x1, y1, x2, y2
 
+    @staticmethod
+    def _local_mask_signature_bbox(
+        mask_np: np.ndarray,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        ys, xs = np.where(mask_np)
+        if xs.size == 0 or ys.size == 0:
+            return None
+        return (
+            int(xs.min()),
+            int(ys.min()),
+            int(xs.max()) + 1,
+            int(ys.max()) + 1,
+        )
+
     def _compute_luminance_stats(
         self, image_np: np.ndarray, mask_np: np.ndarray
     ) -> Tuple[float, float]:
@@ -1184,6 +1263,827 @@ class FluxKleinInpainter:
 
         return float(np.mean(l_values)), float(np.std(l_values)) + 1e-6
 
+    @staticmethod
+    def _extreme_tone_mask(image_np: np.ndarray) -> np.ndarray:
+        """Protect pure manga black/white from luminance remapping."""
+        rgb = np.asarray(image_np)
+        if rgb.ndim != 3 or rgb.shape[2] < 3:
+            return np.zeros(rgb.shape[:2], dtype=bool)
+        rgb = rgb[:, :, :3]
+        pure_black = np.all(rgb <= EDGE_LUMINANCE_EXTREME_LOW, axis=2)
+        pure_white = np.all(rgb >= EDGE_LUMINANCE_EXTREME_HIGH, axis=2)
+        return pure_black | pure_white
+
+    def _edge_luminance_boundary_masks(
+        self,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        side_masks = self._rect_side_luminance_boundary_masks(
+            correction_mask, all_inpaint_mask
+        )
+        if not side_masks:
+            mask = np.asarray(correction_mask).astype(bool)
+            return np.zeros_like(mask), np.zeros_like(mask)
+        inner_edge = np.zeros_like(np.asarray(correction_mask).astype(bool))
+        outer_edge = np.zeros_like(inner_edge)
+        for _, side_inner, side_outer in side_masks:
+            inner_edge |= side_inner
+            outer_edge |= side_outer
+        return inner_edge, outer_edge
+
+    @staticmethod
+    def _center_point(start: int, end: int) -> int:
+        length = max(0, int(end) - int(start))
+        if length <= 0:
+            return int(start)
+        return int(start) + (length - 1) // 2
+
+    @classmethod
+    def _rect_side_luminance_sample_masks(
+        cls,
+        correction_mask: np.ndarray,
+        inset: int,
+    ) -> List[Tuple[str, np.ndarray]]:
+        mask = np.asarray(correction_mask).astype(bool)
+        if not np.any(mask):
+            return []
+
+        ys, xs = np.where(mask)
+        if ys.size == 0 or xs.size == 0:
+            return []
+        x1 = int(xs.min())
+        x2 = int(xs.max()) + 1
+        y1 = int(ys.min())
+        y2 = int(ys.max()) + 1
+        if x2 <= x1 or y2 <= y1:
+            return []
+
+        inset = max(0, int(inset))
+        x_center = cls._center_point(x1, x2)
+        y_center = cls._center_point(y1, y2)
+        sides: List[Tuple[str, np.ndarray]] = []
+
+        def add_point(
+            name: str,
+            point_y: int,
+            point_x: int,
+        ) -> None:
+            if not mask[point_y, point_x]:
+                return
+            point_mask = np.zeros_like(mask)
+            point_mask[point_y, point_x] = True
+            sides.append((name, point_mask))
+
+        if y1 + inset < y2:
+            add_point("top", y1 + inset, x_center)
+        if x2 - 1 - inset >= x1:
+            add_point("right", y_center, x2 - 1 - inset)
+        if y2 - 1 - inset >= y1:
+            add_point("bottom", y2 - 1 - inset, x_center)
+        if x1 + inset < x2:
+            add_point("left", y_center, x1 + inset)
+
+        return sides
+
+    @staticmethod
+    def _rect_side_luminance_boundary_masks(
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+    ) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+        return [
+            (name, side_mask, side_mask.copy())
+            for name, side_mask in FluxKleinInpainter._rect_side_luminance_sample_masks(
+                correction_mask, EDGE_LUMINANCE_SAMPLE_INSET
+            )
+        ]
+
+    @staticmethod
+    def _edge_luminance_score_from_values(
+        inner_l: np.ndarray,
+        outer_l: np.ndarray,
+    ) -> Tuple[float, Dict[str, float]]:
+        inner_l = np.asarray(inner_l, dtype=np.float32)
+        outer_l = np.asarray(outer_l, dtype=np.float32)
+        inner_mean = float(np.mean(inner_l))
+        outer_mean = float(np.mean(outer_l))
+        inner_median = float(np.median(inner_l))
+        outer_median = float(np.median(outer_l))
+        inner_std = float(np.std(inner_l)) + 1e-6
+        outer_std = float(np.std(outer_l)) + 1e-6
+        score = float(abs(outer_mean - inner_mean))
+        mean_delta = float(outer_mean - inner_mean)
+        median_delta = float(outer_median - inner_median)
+        return float(score), {
+            "inner_mean": inner_mean,
+            "outer_mean": outer_mean,
+            "inner_median": inner_median,
+            "outer_median": outer_median,
+            "inner_std": inner_std,
+            "outer_std": outer_std,
+            "mean_delta": mean_delta,
+            "median_delta": median_delta,
+        }
+
+    def _edge_luminance_side_stats(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+    ) -> List[Dict[str, Any]]:
+        side_masks = self._rect_side_luminance_boundary_masks(
+            correction_mask, all_inpaint_mask
+        )
+        if not side_masks:
+            return []
+
+        protected_extreme = self._extreme_tone_mask(generated_np)
+        candidate_side_masks = self._rect_side_luminance_sample_masks(
+            correction_mask, EDGE_LUMINANCE_SAMPLE_INSET
+        )
+        valid_candidate_sides = {
+            name
+            for name, candidate_mask in candidate_side_masks
+            if int(np.count_nonzero(candidate_mask & ~protected_extreme))
+            >= EDGE_LUMINANCE_MIN_EDGE_PIXELS
+        }
+        if not valid_candidate_sides:
+            return []
+
+        generated_lab = cv2.cvtColor(generated_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+        original_lab = cv2.cvtColor(original_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+        side_stats: List[Dict[str, Any]] = []
+
+        for side_name, inner_edge, outer_edge in side_masks:
+            inner_eval = inner_edge & ~protected_extreme
+            if (
+                int(np.count_nonzero(inner_eval)) < EDGE_LUMINANCE_MIN_EDGE_PIXELS
+            ):
+                continue
+
+            inner_l = generated_lab[:, :, 0][inner_eval]
+            outer_l = original_lab[:, :, 0][inner_eval]
+            if inner_l.size < EDGE_LUMINANCE_MIN_EDGE_PIXELS:
+                continue
+
+            score, values = self._edge_luminance_score_from_values(inner_l, outer_l)
+            weight = max(
+                EDGE_LUMINANCE_MIN_EDGE_PIXELS,
+                int(inner_l.size),
+            )
+            side_stats.append(
+                {
+                    **values,
+                    "side": side_name,
+                    "score": score,
+                    "weight": weight,
+                    "inner_edge": inner_eval,
+                    "outer_edge": inner_eval,
+                }
+            )
+
+        return side_stats
+
+    def _edge_luminance_eval_side_stats(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+    ) -> List[Dict[str, Any]]:
+        side_masks = self._rect_side_luminance_sample_masks(
+            correction_mask, EDGE_LUMINANCE_EVAL_INSET
+        )
+        if not side_masks:
+            return []
+
+        protected_extreme = self._extreme_tone_mask(generated_np)
+        candidate_side_masks = self._rect_side_luminance_sample_masks(
+            correction_mask, EDGE_LUMINANCE_SAMPLE_INSET
+        )
+        valid_candidate_sides = {
+            name
+            for name, candidate_mask in candidate_side_masks
+            if int(np.count_nonzero(candidate_mask & ~protected_extreme))
+            >= EDGE_LUMINANCE_MIN_EDGE_PIXELS
+        }
+        if not valid_candidate_sides:
+            return []
+
+        generated_lab = cv2.cvtColor(generated_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+        original_lab = cv2.cvtColor(original_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+
+        mask = np.asarray(correction_mask).astype(bool)
+        radius = max(0, int(EDGE_LUMINANCE_EVAL_RADIUS))
+        generated_l = generated_lab[:, :, 0]
+        original_l = original_lab[:, :, 0]
+        side_stats: List[Dict[str, Any]] = []
+        for side_name, sample_line in side_masks:
+            if side_name not in valid_candidate_sides:
+                continue
+            eval_mask = sample_line & ~protected_extreme
+            if int(np.count_nonzero(eval_mask)) < EDGE_LUMINANCE_MIN_EDGE_PIXELS:
+                continue
+
+            points_y, points_x = np.where(eval_mask)
+            if points_y.size == 0 or points_x.size == 0:
+                continue
+            point_y = int(points_y[0])
+            point_x = int(points_x[0])
+            y1 = max(0, point_y - radius)
+            y2 = min(mask.shape[0], point_y + radius + 1)
+            x1 = max(0, point_x - radius)
+            x2 = min(mask.shape[1], point_x + radius + 1)
+            window_mask = np.zeros_like(mask)
+            window_mask[y1:y2, x1:x2] = True
+            window_mask &= mask
+            window_mask &= ~protected_extreme
+            if int(np.count_nonzero(window_mask)) < EDGE_LUMINANCE_MIN_EDGE_PIXELS:
+                continue
+
+            inner_l = generated_l[window_mask]
+            outer_l = original_l[window_mask]
+            if inner_l.size < EDGE_LUMINANCE_MIN_EDGE_PIXELS:
+                continue
+
+            score, values = self._edge_luminance_score_from_values(inner_l, outer_l)
+            side_stats.append(
+                {
+                    **values,
+                    "side": side_name,
+                    "score": score,
+                    "weight": int(inner_l.size),
+                    "inner_edge": eval_mask,
+                    "outer_edge": eval_mask,
+                }
+            )
+
+        return side_stats
+
+    def _edge_luminance_stats(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+    ) -> Optional[Dict[str, Any]]:
+        mask = np.asarray(correction_mask).astype(bool)
+        if not np.any(mask):
+            return None
+
+        side_stats = self._edge_luminance_eval_side_stats(
+            generated_np, original_np, mask, all_inpaint_mask
+        )
+        if not side_stats:
+            return None
+
+        total_weight = float(sum(int(stat["weight"]) for stat in side_stats))
+        if total_weight <= 0:
+            return None
+        score = sum(float(stat["score"]) * int(stat["weight"]) for stat in side_stats)
+        score /= total_weight
+
+        def weighted_mean(key: str) -> float:
+            return (
+                sum(float(stat[key]) * int(stat["weight"]) for stat in side_stats)
+                / total_weight
+            )
+
+        inner_edge = np.zeros_like(mask)
+        outer_edge = np.zeros_like(mask)
+        for stat in side_stats:
+            inner_edge |= np.asarray(stat["inner_edge"]).astype(bool)
+            outer_edge |= np.asarray(stat["outer_edge"]).astype(bool)
+
+        return {
+            "score": float(score),
+            "inner_mean": weighted_mean("inner_mean"),
+            "outer_mean": weighted_mean("outer_mean"),
+            "inner_median": weighted_mean("inner_median"),
+            "outer_median": weighted_mean("outer_median"),
+            "inner_std": weighted_mean("inner_std"),
+            "outer_std": weighted_mean("outer_std"),
+            "inner_edge": inner_edge,
+            "outer_edge": outer_edge,
+            "side_stats": side_stats,
+        }
+
+    @staticmethod
+    def _trimmed_luminance_mean(values: np.ndarray) -> float:
+        values = np.asarray(values, dtype=np.float32)
+        if values.size == 0:
+            return 127.5
+        trim = float(EDGE_LUMINANCE_INSIDE_TRIM_PERCENT)
+        if values.size >= 10 and trim > 0:
+            low, high = np.percentile(values, [trim, 100.0 - trim])
+            trimmed = values[(values >= low) & (values <= high)]
+            if trimmed.size > 0:
+                values = trimmed
+        return float(np.mean(values))
+
+    @staticmethod
+    def _rect_luminance_outer_band_mask(
+        correction_mask: np.ndarray,
+        band_width: int,
+    ) -> np.ndarray:
+        mask = np.asarray(correction_mask).astype(bool)
+        outer = np.zeros_like(mask)
+        if not np.any(mask):
+            return outer
+
+        ys, xs = np.where(mask)
+        if ys.size == 0 or xs.size == 0:
+            return outer
+        x1 = int(xs.min())
+        x2 = int(xs.max()) + 1
+        y1 = int(ys.min())
+        y2 = int(ys.max()) + 1
+        h, w = mask.shape
+        band_width = max(1, int(band_width))
+
+        outer[max(0, y1 - band_width) : y1, x1:x2] = True
+        outer[y2 : min(h, y2 + band_width), x1:x2] = True
+        outer[y1:y2, max(0, x1 - band_width) : x1] = True
+        outer[y1:y2, x2 : min(w, x2 + band_width)] = True
+        outer &= ~mask
+        return outer
+
+    def _inside_luminance_stats(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+    ) -> Optional[Dict[str, Any]]:
+        mask = np.asarray(correction_mask).astype(bool)
+        if not np.any(mask):
+            return None
+
+        generated_lab = cv2.cvtColor(generated_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+        original_lab = cv2.cvtColor(original_np, cv2.COLOR_RGB2LAB).astype(
+            np.float32
+        )
+        generated_l_full = generated_lab[:, :, 0]
+        original_l_full = original_lab[:, :, 0]
+
+        protected = self._extreme_tone_mask(generated_np) | self._extreme_tone_mask(
+            original_np
+        )
+        base_mask = mask & ~protected
+        base_pixels = int(np.count_nonzero(base_mask))
+        if base_pixels < EDGE_LUMINANCE_INSIDE_MIN_PIXELS:
+            return None
+
+        valid_mask = base_mask.copy()
+        original_values = original_l_full[base_mask]
+        generated_values = generated_l_full[base_mask]
+        if original_values.size >= 10:
+            original_low, original_high = np.percentile(original_values, [20, 80])
+            generated_low, generated_high = np.percentile(generated_values, [20, 80])
+            valid_mask &= original_l_full >= float(original_low)
+            valid_mask &= original_l_full <= float(original_high)
+            valid_mask &= generated_l_full >= float(generated_low)
+            valid_mask &= generated_l_full <= float(generated_high)
+
+        valid_mask &= (
+            np.abs(original_l_full - generated_l_full)
+            <= EDGE_LUMINANCE_INSIDE_MAX_SOURCE_DIFF
+        )
+
+        outer_band = self._rect_luminance_outer_band_mask(
+            mask, EDGE_LUMINANCE_INSIDE_BOUNDARY_BAND
+        )
+        outer_band &= ~protected
+        if int(np.count_nonzero(outer_band)) >= EDGE_LUMINANCE_INSIDE_MIN_PIXELS:
+            boundary_l = original_l_full[outer_band]
+            boundary_mean = self._trimmed_luminance_mean(boundary_l)
+            valid_mask &= (
+                np.abs(original_l_full - boundary_mean)
+                <= EDGE_LUMINANCE_INSIDE_BOUNDARY_TOLERANCE
+            ) | (
+                np.abs(generated_l_full - boundary_mean)
+                <= EDGE_LUMINANCE_INSIDE_BOUNDARY_TOLERANCE
+            )
+
+        min_valid_pixels = max(
+            EDGE_LUMINANCE_INSIDE_MIN_PIXELS,
+            int(round(base_pixels * EDGE_LUMINANCE_INSIDE_MIN_VALID_RATIO)),
+        )
+        if int(np.count_nonzero(valid_mask)) < min_valid_pixels:
+            return None
+
+        generated_l = generated_lab[:, :, 0][valid_mask]
+        original_l = original_lab[:, :, 0][valid_mask]
+        if generated_l.size < min_valid_pixels:
+            return None
+
+        generated_mean = float(np.mean(generated_l))
+        original_mean = float(np.mean(original_l))
+        generated_median = float(np.median(generated_l))
+        original_median = float(np.median(original_l))
+        generated_trimmed = self._trimmed_luminance_mean(generated_l)
+        original_trimmed = self._trimmed_luminance_mean(original_l)
+
+        mean_delta = original_mean - generated_mean
+        median_delta = original_median - generated_median
+        trimmed_delta = original_trimmed - generated_trimmed
+        mean_score = abs(mean_delta)
+        median_score = abs(median_delta)
+        trimmed_score = abs(trimmed_delta)
+        score = (
+            0.50 * trimmed_score
+            + 0.30 * median_score
+            + 0.20 * mean_score
+        )
+
+        return {
+            "score": float(score),
+            "mean_score": float(mean_score),
+            "median_score": float(median_score),
+            "trimmed_score": float(trimmed_score),
+            "mean_delta": float(mean_delta),
+            "median_delta": float(median_delta),
+            "trimmed_delta": float(trimmed_delta),
+            "inner_mean": generated_mean,
+            "outer_mean": original_mean,
+            "inner_median": generated_median,
+            "outer_median": original_median,
+            "inner_trimmed_mean": generated_trimmed,
+            "outer_trimmed_mean": original_trimmed,
+            "weight": int(generated_l.size),
+            "valid_mask": valid_mask,
+            "valid_ratio": float(generated_l.size / max(base_pixels, 1)),
+        }
+
+    @staticmethod
+    def _luminance_selection_score(
+        edge_score: Optional[float],
+        inside_score: Optional[float],
+    ) -> float:
+        score = 0.0
+        has_score = False
+        if edge_score is not None and np.isfinite(edge_score):
+            score += float(edge_score)
+            has_score = True
+        if inside_score is not None and np.isfinite(inside_score):
+            score += EDGE_LUMINANCE_INSIDE_SCORE_WEIGHT * float(inside_score)
+            has_score = True
+        return score if has_score else float("inf")
+
+    def _build_luminance_candidate(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        stats: Dict[str, Any],
+        mode: str,
+    ) -> Optional[np.ndarray]:
+        mask = np.asarray(correction_mask).astype(bool)
+        target_mask = mask & ~self._extreme_tone_mask(generated_np)
+        if int(np.count_nonzero(target_mask)) < EDGE_LUMINANCE_MIN_EDGE_PIXELS:
+            return None
+
+        lab = cv2.cvtColor(generated_np, cv2.COLOR_RGB2LAB).astype(np.float32)
+        l_channel = lab[:, :, 0]
+        target_l = l_channel[target_mask].astype(np.float32)
+
+        inner_mean = float(stats["inner_mean"])
+        outer_mean = float(stats["outer_mean"])
+        inner_median = float(stats["inner_median"])
+        outer_median = float(stats["outer_median"])
+        inner_std = max(float(stats.get("inner_std", 1.0)), 1e-6)
+        outer_std = max(float(stats.get("outer_std", 1.0)), 1e-6)
+
+        if mode == "median_shift":
+            delta = float(stats.get("median_delta", outer_median - inner_median))
+        elif mode in {"mean_shift", "inside_shift"}:
+            delta = float(stats.get("mean_delta", outer_mean - inner_mean))
+        elif mode == "mask_mean_shift":
+            delta = float(stats.get("mean_delta", outer_mean - inner_mean))
+        elif mode == "mask_median_shift":
+            delta = float(stats.get("median_delta", outer_median - inner_median))
+        elif mode == "mask_trimmed_mean_shift":
+            delta = float(
+                stats.get(
+                    "trimmed_delta",
+                    stats.get("mean_delta", outer_mean - inner_mean),
+                )
+            )
+        else:
+            return None
+        corrected_l = target_l + np.clip(delta, -48.0, 48.0)
+
+        l_channel[target_mask] = np.clip(corrected_l, 0, 255)
+
+        converted_np = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+        result_np = generated_np.copy()
+        result_np[target_mask] = converted_np[target_mask]
+        return result_np
+
+    def _match_luminance_edge_guarded_np(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+        verbose: bool = False,
+        label: str = "region",
+    ) -> Tuple[np.ndarray, bool]:
+        return self._match_luminance_rect_side_guarded_np(
+            generated_np,
+            original_np,
+            correction_mask,
+            all_inpaint_mask,
+            verbose=verbose,
+            label=label,
+        )
+
+        mask = np.asarray(correction_mask).astype(bool)
+        if not np.any(mask):
+            return generated_np, False
+
+        stats = self._edge_luminance_stats(
+            generated_np, original_np, mask, all_inpaint_mask
+        )
+        if stats is None:
+            log_message(
+                f"  - Luminance edge check skipped for {label}: not enough usable edge pixels",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        base_score = float(stats["score"])
+        if base_score <= EDGE_LUMINANCE_TRIGGER_DELTA:
+            log_message(
+                f"  - Luminance edge check for {label}: ΔL={base_score:.1f}, keeping Flux",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        candidates = []
+        for mode in ("median_shift", "mean_shift", "affine", "soft_affine"):
+            candidate_np = self._build_luminance_candidate(
+                generated_np, original_np, mask, stats, mode
+            )
+            if candidate_np is None:
+                continue
+            candidate_stats = self._edge_luminance_stats(
+                candidate_np, original_np, mask, all_inpaint_mask
+            )
+            if candidate_stats is None:
+                continue
+            candidates.append((float(candidate_stats["score"]), mode, candidate_np))
+
+        if not candidates:
+            log_message(
+                f"  - Luminance correction skipped for {label}: no valid candidate",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        best_score, best_mode, best_np = min(candidates, key=lambda item: item[0])
+        improvement = base_score - best_score
+        improvement_ratio = improvement / max(base_score, 1e-6)
+
+        if (
+            improvement < EDGE_LUMINANCE_MIN_IMPROVEMENT
+            or best_score > EDGE_LUMINANCE_ACCEPT_DELTA
+            or (
+                best_score > EDGE_LUMINANCE_TARGET_DELTA
+                and improvement_ratio < 0.35
+            )
+        ):
+            log_message(
+                "  - Luminance correction rejected for "
+                f"{label}: best {best_mode} ΔL={best_score:.1f}, "
+                f"Flux ΔL={base_score:.1f}",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        candidate_summary = ", ".join(
+            f"{mode}:{score:.1f}" for score, mode, _ in sorted(candidates)
+        )
+        log_message(
+            "  - Luminance correction selected for "
+            f"{label}: {best_mode} ΔL {base_score:.1f}->{best_score:.1f} "
+            f"({candidate_summary})",
+            verbose=verbose,
+        )
+        return best_np, True
+
+    def _match_luminance_rect_side_guarded_np(
+        self,
+        generated_np: np.ndarray,
+        original_np: np.ndarray,
+        correction_mask: np.ndarray,
+        all_inpaint_mask: Optional[np.ndarray] = None,
+        verbose: bool = False,
+        label: str = "region",
+    ) -> Tuple[np.ndarray, bool]:
+        mask = np.asarray(correction_mask).astype(bool)
+        if not np.any(mask):
+            return generated_np, False
+
+        edge_stats = self._edge_luminance_stats(
+            generated_np, original_np, mask, all_inpaint_mask
+        )
+        inside_stats = self._inside_luminance_stats(
+            generated_np, original_np, mask
+        )
+        if edge_stats is None and inside_stats is None:
+            log_message(
+                f"  - Luminance rect-side check skipped for {label}: "
+                "not enough usable pixels",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        base_edge_score = (
+            float(edge_stats["score"]) if edge_stats is not None else None
+        )
+        base_inside_score = (
+            float(inside_stats["score"]) if inside_stats is not None else None
+        )
+        edge_clear = (
+            base_edge_score is None
+            or base_edge_score <= EDGE_LUMINANCE_TRIGGER_DELTA
+        )
+        inside_clear = (
+            base_inside_score is None
+            or base_inside_score <= EDGE_LUMINANCE_TRIGGER_DELTA
+        )
+        if edge_clear and inside_clear:
+            edge_text = (
+                f"{base_edge_score:.1f}" if base_edge_score is not None else "n/a"
+            )
+            inside_text = (
+                f"{base_inside_score:.1f}"
+                if base_inside_score is not None
+                else "n/a"
+            )
+            log_message(
+                f"  - Luminance rect-side check for {label}: "
+                f"edge dL={edge_text}, inside dL={inside_text}, keeping Flux",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        base_score = self._luminance_selection_score(
+            base_edge_score, base_inside_score
+        )
+
+        side_stats = self._edge_luminance_side_stats(
+            generated_np, original_np, mask, all_inpaint_mask
+        )
+        if not side_stats and inside_stats is None:
+            log_message(
+                f"  - Luminance correction skipped for {label}: "
+                "no valid candidate source",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        candidates = []
+
+        def add_candidate(candidate_np: Optional[np.ndarray], mode_name: str) -> None:
+            if candidate_np is None:
+                return
+            candidate_edge_stats = self._edge_luminance_stats(
+                candidate_np, original_np, mask, all_inpaint_mask
+            )
+            candidate_inside_stats = self._inside_luminance_stats(
+                candidate_np, original_np, mask
+            )
+            candidate_edge_score = (
+                float(candidate_edge_stats["score"])
+                if candidate_edge_stats is not None
+                else None
+            )
+            candidate_inside_score = (
+                float(candidate_inside_stats["score"])
+                if candidate_inside_stats is not None
+                else None
+            )
+            if (
+                base_inside_score is not None
+                and candidate_inside_score is not None
+                and candidate_inside_score
+                > base_inside_score + EDGE_LUMINANCE_INSIDE_WORSEN_TOLERANCE
+            ):
+                return
+            if (
+                base_edge_score is not None
+                and candidate_edge_score is not None
+                and candidate_edge_score
+                > base_edge_score + EDGE_LUMINANCE_INSIDE_WORSEN_TOLERANCE
+            ):
+                return
+            candidate_score = self._luminance_selection_score(
+                candidate_edge_score, candidate_inside_score
+            )
+            if not np.isfinite(candidate_score):
+                return
+            candidates.append(
+                (
+                    float(candidate_score),
+                    float(
+                        candidate_edge_score
+                        if candidate_edge_score is not None
+                        else candidate_score
+                    ),
+                    float(
+                        candidate_inside_score
+                        if candidate_inside_score is not None
+                        else candidate_score
+                    ),
+                    mode_name,
+                    candidate_np,
+                )
+            )
+
+        for side_stat in side_stats:
+            side_name = str(side_stat.get("side", "side"))
+            candidate_np = self._build_luminance_candidate(
+                generated_np, original_np, mask, side_stat, "inside_shift"
+            )
+            add_candidate(candidate_np, f"{side_name}/inside_shift")
+
+        if inside_stats is not None:
+            for mode in (
+                "mask_trimmed_mean_shift",
+                "mask_mean_shift",
+                "mask_median_shift",
+            ):
+                candidate_np = self._build_luminance_candidate(
+                    generated_np, original_np, mask, inside_stats, mode
+                )
+                add_candidate(candidate_np, mode)
+
+        if not candidates:
+            log_message(
+                f"  - Luminance correction skipped for {label}: no valid candidate",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        best_score, best_edge_score, best_inside_score, best_mode, best_np = min(
+            candidates, key=lambda item: (item[0], item[2], item[1])
+        )
+        improvement = base_score - best_score
+        if improvement <= EDGE_LUMINANCE_MIN_IMPROVEMENT:
+            edge_text = (
+                f"{base_edge_score:.1f}" if base_edge_score is not None else "n/a"
+            )
+            inside_text = (
+                f"{base_inside_score:.1f}"
+                if base_inside_score is not None
+                else "n/a"
+            )
+            log_message(
+                "  - Luminance correction rejected for "
+                f"{label}: best {best_mode} score={best_score:.1f}, "
+                f"Flux score={base_score:.1f} "
+                f"(edge {edge_text}->{best_edge_score:.1f}, "
+                f"inside {inside_text}->{best_inside_score:.1f})",
+                verbose=verbose,
+            )
+            return generated_np, False
+
+        candidate_summary = ", ".join(
+            f"{mode}:s{score:.1f}/e{edge:.1f}/i{inside:.1f}"
+            for score, edge, inside, mode, _ in sorted(candidates)[:8]
+        )
+        if len(candidates) > 8:
+            candidate_summary += f", ... total={len(candidates)}"
+        edge_text = (
+            f"{base_edge_score:.1f}" if base_edge_score is not None else "n/a"
+        )
+        inside_text = (
+            f"{base_inside_score:.1f}"
+            if base_inside_score is not None
+            else "n/a"
+        )
+        log_message(
+            "  - Luminance correction selected for "
+            f"{label}: {best_mode} score {base_score:.1f}->{best_score:.1f} "
+            f"(edge {edge_text}->{best_edge_score:.1f}, "
+            f"inside {inside_text}->{best_inside_score:.1f}) "
+            f"({candidate_summary})",
+            verbose=verbose,
+        )
+        return best_np, True
+
     def _match_luminance(
         self,
         generated_pil: Image.Image,
@@ -1191,74 +2091,46 @@ class FluxKleinInpainter:
         mask_crop_np: np.ndarray,
         verbose: bool = False,
     ) -> Image.Image:
-        """Match luminance of generated patch to original context using affine correction.
-
-        Uses all non-mask pixels in the crop as context (rather than only
-        outside-bbox pixels), giving a more stable luminance reference.
-        Applies an affine remap (mean + std matching) to preserve the
-        generated patch's internal contrast while aligning brightness.
-        Correction is applied only to the masked region.
-
-        For B&W manga, also neutralizes any chroma drift in the a/b channels.
-
-        Args:
-            generated_pil: Generated patch from Flux Klein (at crop size)
-            original_crop_pil: Original cropped region
-            mask_crop_np: Boolean mask of inpaint region within crop
-            verbose: Whether to print verbose output
-
-        Returns:
-            Luminance-corrected generated patch
-        """
-        context_mask = ~mask_crop_np
-        if not np.any(context_mask) or not np.any(mask_crop_np):
+        """Match local tone and chroma with the Local boundary color field."""
+        if not np.any(mask_crop_np):
             return generated_pil
 
-        original_np = np.asarray(original_crop_pil)
-        generated_np = np.asarray(generated_pil).copy()
+        original_np = np.asarray(original_crop_pil.convert("RGB"))
+        generated_np = np.asarray(generated_pil.convert("RGB")).copy()
+        from core.image.luminance import local_boundary_color_field
+        corrected_np = local_boundary_color_field(generated_np, original_np, mask_crop_np)
+        log_message("  - Local boundary color field correction", verbose=verbose)
+        return Image.fromarray(corrected_np)
 
-        orig_mean, orig_std = self._compute_luminance_stats(original_np, context_mask)
-        gen_mean, gen_std = self._compute_luminance_stats(generated_np, context_mask)
-
-        if abs(orig_mean - gen_mean) < 1.3 and abs(orig_std - gen_std) < 2.0:
+    def _match_luminance_per_region(
+        self,
+        generated_pil: Image.Image,
+        original_crop_pil: Image.Image,
+        grouped_mask_crop_np: np.ndarray,
+        region_mask_crops: List[np.ndarray],
+        verbose: bool = False,
+    ) -> Image.Image:
+        """Apply Local boundary color field independently to grouped regions."""
+        if not region_mask_crops or not np.any(grouped_mask_crop_np):
             return generated_pil
 
-        scale = orig_std / gen_std
-        scale = max(
-            0.5, min(2.0, scale)
-        )  # Prevent extreme stretching from degenerate distributions
-
+        original_np = np.asarray(original_crop_pil.convert("RGB"))
+        generated_np = np.asarray(generated_pil.convert("RGB")).copy()
+        from core.image.luminance import local_boundary_color_field
+        corrected_np = local_boundary_color_field(
+            generated_np, original_np, grouped_mask_crop_np, region_mask_crops,
+        )
         log_message(
-            f"  - Luminance correction: mean {gen_mean:.1f}->{orig_mean:.1f}, "
-            f"std {gen_std:.1f}->{orig_std:.1f} (scale={scale:.2f})",
+            f"  - Local boundary color field: {len(region_mask_crops)} grouped region(s)",
             verbose=verbose,
         )
-
-        lab = cv2.cvtColor(generated_np, cv2.COLOR_RGB2LAB).astype(np.float32)
-
-        l_masked = lab[:, :, 0][mask_crop_np]
-        lab[:, :, 0][mask_crop_np] = np.clip(
-            (l_masked - gen_mean) * scale + orig_mean, 0, 255
-        )
-
-        # Neutralize chroma drift (Klein can introduce color casts on B&W content)
-        orig_lab = cv2.cvtColor(original_np, cv2.COLOR_RGB2LAB).astype(np.float32)
-        for ch in (1, 2):
-            orig_ch_mean = float(np.mean(orig_lab[:, :, ch][context_mask]))
-            gen_ch_mean = float(np.mean(lab[:, :, ch][context_mask]))
-            ch_shift = orig_ch_mean - gen_ch_mean
-            if abs(ch_shift) > 1.0:
-                lab[:, :, ch][mask_crop_np] = np.clip(
-                    lab[:, :, ch][mask_crop_np] + ch_shift, 0, 255
-                )
-
-        corrected_np = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
         return Image.fromarray(corrected_np)
 
     def _prepare_image_for_inference(
         self,
         image_pil: Image.Image,
         verbose: bool = False,
+        fit_narrow_crops: bool = False,
     ) -> Tuple[Image.Image, int, int]:
         """Prepare image for Klein inference.
 
@@ -1269,6 +2141,8 @@ class FluxKleinInpainter:
         Args:
             image_pil: Input PIL image
             verbose: Whether to print verbose output
+            fit_narrow_crops: Enlarge only an invalid short side for mode 3's
+                panel-bounded crops, independently of optional 1MP upscaling.
 
         Returns:
             Tuple of (prepared image, original width, original height)
@@ -1295,6 +2169,18 @@ class FluxKleinInpainter:
 
         new_w = self._quantize_dimension(new_w)
         new_h = self._quantize_dimension(new_h)
+        # Panel-bounded crops can be long strips. Resize the exact crop's short
+        # side to satisfy Flux2's input check without sampling adjacent panels.
+        if fit_narrow_crops:
+            minimum_short_side = math.ceil(
+                max(new_w, new_h) / self.MAX_INFERENCE_ASPECT_RATIO / self.RESOLUTION_MULTIPLE
+            ) * self.RESOLUTION_MULTIPLE
+            if new_w < minimum_short_side:
+                new_w = minimum_short_side
+                reason += ", narrow crop upscaling to fit 8:1"
+            if new_h < minimum_short_side:
+                new_h = minimum_short_side
+                reason += ", narrow crop upscaling to fit 8:1"
         while new_w * new_h > self.MAX_INFERENCE_PIXELS:
             if new_w >= new_h and new_w > self.MIN_RESOLUTION:
                 new_w -= self.RESOLUTION_MULTIPLE
@@ -1312,41 +2198,6 @@ class FluxKleinInpainter:
 
         return image_pil, orig_w, orig_h
 
-    def _run_sdcpp_inference(
-        self,
-        image_pil: Image.Image,
-        width: int,
-        height: int,
-        seed: int,
-        verbose: bool = False,
-    ) -> Image.Image:
-        if self.sdcpp_assets is None:
-            raise ModelError("Flux.2 Klein sd.cpp server is not loaded.")
-
-        payload = {
-            "prompt": self.KLEIN_PROMPT,
-            "negative_prompt": "",
-            "width": int(width),
-            "height": int(height),
-            "seed": int(seed),
-            "batch_count": 1,
-            "ref_images": [pil_to_base64_png(image_pil)],
-            "sample_params": {
-                "sample_method": "euler",
-                "sample_steps": int(self.num_inference_steps),
-                "guidance": {
-                    "txt_cfg": 1.0,
-                    "img_cfg": 1.0,
-                    "distilled_guidance": float(self.KLEIN_GUIDANCE_SCALE),
-                },
-            },
-            "output_format": "png",
-            "output_compression": 100,
-        }
-        return run_image_job(
-            self.sdcpp_assets, payload, verbose=verbose, timeout_sec=900
-        )
-
     def inpaint_mask(
         self,
         image_pil: Image.Image,
@@ -1356,6 +2207,9 @@ class FluxKleinInpainter:
         strict_mask_clipping: bool = False,
         composite_clip_bbox: Optional[Tuple[int, int, int, int]] = None,
         ocr_params: Optional[Dict] = None,
+        luminance_match_masks: Optional[List[np.ndarray]] = None,
+        context_panels: Optional[List[Tuple[int, int, int, int]]] = None,
+        context_panel_bbox: Optional[Tuple[int, int, int, int]] = None,
     ) -> Image.Image:
         """Inpaint a specific mask region in the image using Flux.2 Klein.
 
@@ -1369,6 +2223,11 @@ class FluxKleinInpainter:
             composite_clip_bbox: Optional (x1, y1, x2, y2) bbox to clip the final
                 composite mask to
             ocr_params: Optional OCR parameters dict for cache key generation
+            luminance_match_masks: Optional original region masks to use for
+                independent luminance matching inside a grouped Flux crop
+            context_panels: When supplied, keep native context within its panel
+                or avoid adding other panels around unmatched text.
+            context_panel_bbox: Smallest panel containing the replacement box.
 
         Returns:
             PIL.Image: The inpainted image
@@ -1381,6 +2240,14 @@ class FluxKleinInpainter:
 
         if not np.any(mask_np):
             return image_pil
+
+        generator_seed, random_seed_requested = _resolve_flux_seed(seed)
+        cache_seed = -1 if random_seed_requested else generator_seed
+        if random_seed_requested:
+            log_message(
+                f"  - Random Flux seed selected: {generator_seed}",
+                verbose=verbose or self.verbose,
+            )
 
         log_message(
             f"  - Flux.2 Klein {self.variant.upper()} inpainting...", verbose=verbose
@@ -1405,21 +2272,33 @@ class FluxKleinInpainter:
         blur_radius = max(MIN_BLUR_RADIUS, min(blur_radius, MAX_BLUR_RADIUS))
 
         img_h, img_w = mask_np.shape
-        x1 = max(0, x_min - padding)
-        y1 = max(0, y_min - padding)
-        x2 = min(img_w, x_max + 1 + padding)
-        y2 = min(img_h, y_max + 1 + padding)
-        x1, y1, x2, y2 = self._expand_bounds_to_min_size(x1, y1, x2, y2, img_w, img_h)
+        crop_metadata = {}
+        if context_panels is not None:
+            from core.osb_cleanup import panel_context_crop
+            planning_bbox = (x_min, y_min, x_max + 1, y_max + 1)
+            x1, y1, x2, y2 = panel_context_crop(planning_bbox, img_w, img_h, padding,
+                                              context_panels, context_panel_bbox)
+            # Model dimensions are handled by resizing this exact native crop.
+            # Minimum-size expansion and rounding must not sample another panel.
+            crop_metadata = dict(context_policy="panel_batch_v3", planning_bbox=planning_bbox,
+                                 panel_bbox=context_panel_bbox, requested_padding=padding,
+                                 context_panels=context_panels, narrow_crop_upscale="aspect_fit_v1")
+        else:
+            x1 = max(0, x_min - padding)
+            y1 = max(0, y_min - padding)
+            x2 = min(img_w, x_max + 1 + padding)
+            y2 = min(img_h, y_max + 1 + padding)
+            x1, y1, x2, y2 = self._expand_bounds_to_min_size(x1, y1, x2, y2, img_w, img_h)
 
-        width = min(self._quantize_dimension(x2 - x1), img_w)
-        height = min(self._quantize_dimension(y2 - y1), img_h)
+            width = min(self._quantize_dimension(x2 - x1), img_w)
+            height = min(self._quantize_dimension(y2 - y1), img_h)
 
-        if x1 + width > img_w:
-            x1 = max(0, img_w - width)
-        if y1 + height > img_h:
-            y1 = max(0, img_h - height)
-        x2 = x1 + width
-        y2 = y1 + height
+            if x1 + width > img_w:
+                x1 = max(0, img_w - width)
+            if y1 + height > img_h:
+                y1 = max(0, img_h - height)
+            x2 = x1 + width
+            y2 = y1 + height
         width = x2 - x1
         height = y2 - y1
 
@@ -1440,6 +2319,7 @@ class FluxKleinInpainter:
 
         # Build cache parameters
         cache_params = {
+            "cache_version": "osb-rect-raw-v14-filtered-inside-luminance",
             "bbox": (x1, y1, width, height),
             "padding": padding,
             "blur": blur_radius,
@@ -1448,12 +2328,30 @@ class FluxKleinInpainter:
             "upscale_small": self.upscale_small_crops,
             "max_pixels": self.MAX_INFERENCE_PIXELS,
             "min_size": (self.MIN_RESOLUTION, self.MIN_RESOLUTION),
-            "backend": self.backend,
         }
-        if self.backend == "sdcpp":
-            cache_params["sdcpp_cache"] = self.sdcpp_cache_mode
-            cache_params["sdcpp_diffusion_quant"] = self.sdcpp_diffusion_quant
-            cache_params["sdcpp_text_encoder_quant"] = self.sdcpp_text_encoder_quant
+        cache_params.update(crop_metadata)
+        local_luminance_masks: List[np.ndarray] = []
+        if luminance_match_masks:
+            lum_region_signature = []
+            for region_mask in luminance_match_masks:
+                region_mask_np = np.asarray(region_mask)
+                if region_mask_np.dtype != bool:
+                    region_mask_np = region_mask_np.astype(bool)
+                if region_mask_np.shape == mask_np.shape:
+                    region_crop = region_mask_np[y1:y2, x1:x2]
+                elif region_mask_np.shape == mask_crop_np.shape:
+                    region_crop = region_mask_np
+                else:
+                    continue
+                if not np.any(region_crop):
+                    continue
+                local_luminance_masks.append(region_crop)
+                local_bbox = self._local_mask_signature_bbox(region_crop)
+                lum_region_signature.append(
+                    (local_bbox, int(np.count_nonzero(region_crop)))
+                )
+            if lum_region_signature:
+                cache_params["lum_regions"] = tuple(lum_region_signature)
         if strict_mask_clipping:
             cache_params["strict_clip"] = True
         if composite_clip_bbox is not None:
@@ -1463,7 +2361,10 @@ class FluxKleinInpainter:
 
         cache_key = None
         cached_patch = None
-        if self.cache.should_use_inpaint_cache(seed):
+        if self.cache.should_use_inpaint_cache(cache_seed) and not (
+            (self.quality_retry is not None and self.quality_retry.enabled)
+            or (self.quality_repair is not None and self.quality_repair.enabled)
+        ):
             # Downsample mask signature to reduce sensitivity to minor jitter
             if mask_crop_np.size > 0:
                 sig_h = min(64, max(4, mask_crop_np.shape[0]))
@@ -1483,11 +2384,11 @@ class FluxKleinInpainter:
             cache_key = self.cache.get_inpaint_cache_key(
                 image_cropped_pil,
                 mask_sig_np,
-                seed,
+                cache_seed,
                 self.num_inference_steps,
                 0.0,  # Klein doesn't use residual_diff_threshold
                 self.KLEIN_GUIDANCE_SCALE,
-                self.KLEIN_PROMPT,
+                self.prompt,
                 cache_params,
             )
             cached_patch = self.cache.get_inpainted_image(cache_key)
@@ -1532,71 +2433,54 @@ class FluxKleinInpainter:
                 mask_for_composite = clipped_mask
 
         patch_pil = cached_patch
+        repaired_patch = False
 
         if patch_pil is None:
             inference_image, _, _ = self._prepare_image_for_inference(
                 image_cropped_pil,
                 verbose=verbose,
+                fit_narrow_crops=context_panels is not None,
             )
             inference_w, inference_h = inference_image.size
 
             if inference_image.mode == "RGBA":
                 inference_image = inference_image.convert("RGB")
 
+            self.load_models()
+
+            if self.pipeline is None:
+                log_message(
+                    f"Warning: Flux Klein {self.variant.upper()} pipeline unavailable.",
+                    always_print=True,
+                )
+                return image_pil
+
             log_message("  - Running inference...", verbose=verbose)
 
-            with self.manager.flux_inference_lock:
-                self.load_models()
+            patch_pil, diagnostic_id, repaired_patch = self._generate_klein_patch(
+                inference_image, mask_for_composite, (x1, y1, x2, y2),
+                generator_seed, (width, height), verbose, source_crop=image_cropped_pil,
+                **(dict(crop_metadata=crop_metadata) if crop_metadata else {}))
 
-                if self.pipeline is None:
-                    log_message(
-                        f"Warning: Flux Klein {self.variant.upper()} pipeline unavailable.",
-                        always_print=True,
-                    )
-                    return image_pil
+        else:
+            diagnostic_id = _capture_flux_input(
+                f"Flux Klein {self.variant}", image_cropped_pil, mask_for_composite,
+                (x1, y1, x2, y2), generator_seed, cached=True,
+                **crop_metadata,
+            )
+            _capture_flux_output(diagnostic_id, cached_patch, cached=True)
 
-                if self.backend == "sdcpp":
-                    generated_patch_pil = self._run_sdcpp_inference(
-                        inference_image,
-                        inference_w,
-                        inference_h,
-                        seed,
-                        verbose=verbose or self.verbose,
-                    )
-                else:
-                    with torch.inference_mode():
-                        gen = torch.Generator(device=self.DEVICE).manual_seed(seed)
-                        prompt_device = _pipeline_execution_device(
-                            self.pipeline, self.DEVICE
-                        )
-                        prompt_embeds, pooled_prompt_embeds = (
-                            self._get_prompt_embeddings(
-                                prompt_device, verbose=verbose or self.verbose
-                            )
-                        )
-                        out = self.pipeline(
-                            **_flux_prompt_kwargs(
-                                prompt_embeds,
-                                pooled_prompt_embeds,
-                                include_pooled=False,
-                            ),
-                            image=inference_image,
-                            height=inference_h,
-                            width=inference_w,
-                            guidance_scale=self.KLEIN_GUIDANCE_SCALE,
-                            num_inference_steps=self.num_inference_steps,
-                            generator=gen,
-                        )
-                        generated_patch_pil = out.images[0]
-
-            if (inference_w, inference_h) != (width, height):
-                patch_pil = generated_patch_pil.resize(
-                    (width, height), Image.Resampling.LANCZOS
+        uncorrected_patch_pil = patch_pil
+        if self.luminance_correction and not repaired_patch:
+            if local_luminance_masks:
+                patch_pil = self._match_luminance_per_region(
+                    generated_pil=patch_pil,
+                    original_crop_pil=image_cropped_pil,
+                    grouped_mask_crop_np=mask_crop_np,
+                    region_mask_crops=local_luminance_masks,
+                    verbose=verbose,
                 )
             else:
-                patch_pil = generated_patch_pil
-
-            if self.luminance_correction:
                 patch_pil = self._match_luminance(
                     generated_pil=patch_pil,
                     original_crop_pil=image_cropped_pil,
@@ -1656,10 +2540,294 @@ class FluxKleinInpainter:
 
         # Save to cache if generated (not from cache)
         if (
-            self.cache.should_use_inpaint_cache(seed)
+            self.cache.should_use_inpaint_cache(cache_seed)
             and cache_key is not None
             and cached_patch is None
         ):
-            self.cache.set_inpainted_image(cache_key, patch_pil)
+            self.cache.set_inpainted_image(cache_key, uncorrected_patch_pil)
 
+        if inspection_enabled():
+            emit_inspection("klein_luminance_raw", image=uncorrected_patch_pil,
+                            bbox=(x1, y1, x2, y2), alpha=mask_for_composite.cpu().numpy().squeeze(0))
+            emit_inspection("klein_corrected", request_id=diagnostic_id, image=patch_pil)
         return composited_pil
+
+
+class LamaMangaInpainter:
+    """Anime/manga-finetuned Big-LaMa inpainter."""
+
+    MODEL_URL = (
+        "https://github.com/Sanster/models/releases/download/"
+        "AnimeMangaInpainting/anime-manga-big-lama.pt"
+    )
+
+    PAD_MOD = 8
+
+    def __init__(
+        self,
+        device: Optional[torch.device] = None,
+        model_path: Optional[str] = None,
+        verbose: bool = False,
+    ):
+        self.DEVICE = device if device is not None else get_best_device()
+        self.verbose = verbose
+
+        if model_path:
+            self.model_path = Path(model_path)
+        else:
+            self.model_path = (
+                Path(__file__).resolve().parents[2]
+                / "models" / "inpainting"
+                / "anime-manga-big-lama.pt"
+            )
+
+        self.model = None
+
+    def _ensure_model(self) -> Path:
+        """Download the TorchScript checkpoint on first use."""
+        if self.model_path.exists():
+            return self.model_path
+
+        self.model_path.parent.mkdir(parents=True, exist_ok=True)
+
+        log_message(
+            "Preparing manga-finetuned LaMa model...",
+            always_print=True,
+        )
+
+        # Reuse checkpoints from the initial integration, keeping this install portable.
+        legacy_path = Path(torch.hub.get_dir()) / "checkpoints" / self.model_path.name
+        temporary_path = self.model_path.with_suffix(".download")
+        try:
+            if legacy_path.is_file():
+                shutil.copyfile(legacy_path, temporary_path)
+            else:
+                torch.hub.download_url_to_file(
+                    self.MODEL_URL, str(temporary_path), progress=True,
+                )
+            temporary_path.replace(self.model_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+        return self.model_path
+
+    def load_models(self):
+        if self.model is not None:
+            return
+
+        model_path = self._ensure_model()
+
+        log_message(
+            f"Loading LaMa Manga on {self.DEVICE}...",
+            always_print=True,
+        )
+
+        # TorchScript's Windows filename loader cannot open some Unicode paths.
+        # Python can open the file safely and pass its contents to TorchScript.
+        with model_path.open("rb") as checkpoint:
+            self.model = torch.jit.load(
+                checkpoint, map_location=self.DEVICE,
+            ).eval()
+
+    def unload_models(self):
+        self.model = None
+        empty_cache(self.DEVICE)
+
+    @staticmethod
+    def _pad_to_mod(
+        image_tensor: torch.Tensor,
+        mask_tensor: torch.Tensor,
+        mod: int = 8,
+    ):
+        """Pad H/W to multiples of 8, as required by LaMa."""
+        height = image_tensor.shape[-2]
+        width = image_tensor.shape[-1]
+
+        pad_h = (-height) % mod
+        pad_w = (-width) % mod
+
+        if pad_h == 0 and pad_w == 0:
+            return image_tensor, mask_tensor, height, width
+
+        image_tensor = torch.nn.functional.pad(
+            image_tensor,
+            (0, pad_w, 0, pad_h),
+            mode="reflect" if pad_h < height and pad_w < width else "replicate",
+        )
+
+        mask_tensor = torch.nn.functional.pad(
+            mask_tensor,
+            (0, pad_w, 0, pad_h),
+            mode="constant",
+            value=0,
+        )
+
+        return image_tensor, mask_tensor, height, width
+
+    def inpaint_mask(
+        self,
+        image_pil: Image.Image,
+        mask_np: np.ndarray,
+        seed: int = 1,
+        verbose: bool = False,
+        ocr_params: Optional[Dict] = None,
+        strict_mask_clipping: bool = False,
+        composite_clip_bbox: Optional[Tuple[int, int, int, int]] = None,
+        luminance_match_masks: Optional[List[np.ndarray]] = None,
+    ) -> Image.Image:
+        """
+        Inpaint mask using manga-finetuned Big-LaMa.
+
+        Extra arguments are accepted so this has the same interface as
+        the existing Flux inpainters.
+        """
+
+        mask_np = np.asarray(mask_np).astype(bool)
+
+        if not np.any(mask_np):
+            return image_pil
+
+        rgb_image = image_pil.convert("RGB")
+
+        img_w, img_h = rgb_image.size
+
+        if mask_np.shape != (img_h, img_w):
+            raise ValueError(
+                f"Mask shape {mask_np.shape} does not match "
+                f"image size {(img_h, img_w)}"
+            )
+
+        # Respect the pipeline's requested final clipping region.
+        effective_mask = mask_np.copy()
+
+        if composite_clip_bbox is not None:
+            cx1, cy1, cx2, cy2 = composite_clip_bbox
+
+            cx1 = max(0, min(img_w, int(cx1)))
+            cx2 = max(0, min(img_w, int(cx2)))
+            cy1 = max(0, min(img_h, int(cy1)))
+            cy2 = max(0, min(img_h, int(cy2)))
+
+            clip_mask = np.zeros_like(effective_mask)
+
+            if cx2 > cx1 and cy2 > cy1:
+                clip_mask[cy1:cy2, cx1:cx2] = True
+
+            effective_mask &= clip_mask
+
+        if not np.any(effective_mask):
+            return image_pil
+
+        # Find mask bounds.
+        ys, xs = np.where(effective_mask)
+
+        x1 = int(xs.min())
+        x2 = int(xs.max()) + 1
+        y1 = int(ys.min())
+        y2 = int(ys.max()) + 1
+
+        mask_width = x2 - x1
+        mask_height = y2 - y1
+
+        # Give LaMa surrounding artwork as context.
+        context = max(64, max(mask_width, mask_height))
+        context = min(context, 256)
+
+        crop_x1 = max(0, x1 - context)
+        crop_y1 = max(0, y1 - context)
+        crop_x2 = min(img_w, x2 + context)
+        crop_y2 = min(img_h, y2 + context)
+
+        crop_pil = rgb_image.crop(
+            (crop_x1, crop_y1, crop_x2, crop_y2)
+        )
+
+        crop_mask = effective_mask[
+            crop_y1:crop_y2,
+            crop_x1:crop_x2,
+        ]
+
+        image_np = np.asarray(crop_pil).astype(np.float32) / 255.0
+
+        image_tensor = (
+            torch.from_numpy(image_np)
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+            .to(self.DEVICE)
+        )
+
+        mask_tensor = (
+            torch.from_numpy(crop_mask.astype(np.float32))
+            .unsqueeze(0)
+            .unsqueeze(0)
+            .to(self.DEVICE)
+        )
+
+        image_tensor, mask_tensor, original_h, original_w = (
+            self._pad_to_mod(
+                image_tensor,
+                mask_tensor,
+                self.PAD_MOD,
+            )
+        )
+
+        self.load_models()
+
+        log_message(
+            f"  - LaMa Manga inpainting "
+            f"{crop_x2 - crop_x1}x{crop_y2 - crop_y1}",
+            verbose=verbose,
+        )
+
+        request_id = None
+        if inspection_enabled():
+            input_array = image_tensor[0].permute(1, 2, 0).detach().float().cpu().numpy()
+            input_image = Image.fromarray(np.rint(np.clip(input_array, 0, 1) * 255).astype(np.uint8))
+            request_id = _capture_flux_input(
+                "LaMa Manga", input_image, mask_tensor,
+                (crop_x1, crop_y1, crop_x2, crop_y2), seed,
+            )
+
+        with torch.inference_mode():
+            generated = self.model(
+                image_tensor,
+                mask_tensor,
+            )
+
+        if request_id is not None:
+            raw_array = generated[0].permute(1, 2, 0).detach().float().cpu().clamp(0, 1).numpy()
+            _capture_flux_output(request_id, Image.fromarray(np.rint(raw_array * 255).astype(np.uint8)))
+
+        generated = generated[
+            :, :, :original_h, :original_w
+        ]
+
+        generated_np = (
+            generated[0]
+            .permute(1, 2, 0)
+            .detach()
+            .float()
+            .cpu()
+            .clamp(0, 1)
+            .numpy()
+        )
+
+        generated_np = np.rint(
+            generated_np * 255.0
+        ).astype(np.uint8)
+
+        # Critical: preserve every pixel outside the actual text mask.
+        original_crop_np = np.asarray(crop_pil).copy()
+
+        generated_np[~crop_mask] = original_crop_np[~crop_mask]
+
+        generated_pil = Image.fromarray(generated_np)
+
+        result = rgb_image.copy()
+
+        result.paste(
+            generated_pil,
+            (crop_x1, crop_y1),
+        )
+
+        return result

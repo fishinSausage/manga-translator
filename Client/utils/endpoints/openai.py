@@ -1,12 +1,18 @@
+# Modified from meangrinch/MangaTranslator v1.20.2 (Apache-2.0).
 import json
 import time
 from typing import Any, Dict, List, Optional
 
 import requests
+from core.inspection import emit_inspection
 
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
 from utils.model_metadata import get_gpt5_generation, is_gpt5_series
+
+# A dense page with medium reasoning can think for several minutes before replying.
+CONNECT_TIMEOUT_SECONDS = 15
+REPLY_TIMEOUT_SECONDS = 600
 
 
 def call_openai_endpoint(
@@ -16,7 +22,7 @@ def call_openai_endpoint(
     generation_config: Dict[str, Any],
     system_prompt: Optional[str] = None,
     debug: bool = False,
-    timeout: int = 120,
+    timeout=(CONNECT_TIMEOUT_SECONDS, REPLY_TIMEOUT_SECONDS),
     max_retries: int = 3,
     base_delay: float = 1.0,
     enable_web_search: bool = False,
@@ -27,12 +33,11 @@ def call_openai_endpoint(
     Args:
         api_key (str): OpenAI API key.
         model_name (str): OpenAI model to use.
-        parts (List[Dict[str, Any]]): List of content parts (text, images).
-                                      # Assumes the first part is the text prompt, subsequent are images.
+        parts (List[Dict[str, Any]]): Ordered content parts containing text and images.
         generation_config (Dict[str, Any]): Configuration for generation (temp, top_p, max_tokens).
                                             # 'top_k' is ignored by OpenAI Chat API.
         debug (bool): Whether to print debugging information.
-        timeout (int): Request timeout in seconds.
+        timeout: Seconds to connect and to wait for the reply, as requests' (connect, read) pair.
         max_retries (int): Maximum number of retries for rate limiting errors.
         base_delay (float): Initial delay for retries in seconds.
 
@@ -47,9 +52,7 @@ def call_openai_endpoint(
     """
     if not api_key:
         raise ValidationError("API key is required for OpenAI endpoint")
-    text_part = next((p for p in parts if "text" in p), None)
-    image_parts = [p for p in parts if "inline_data" in p]
-    if not text_part:
+    if not any("text" in part for part in parts):
         raise ValidationError(
             "Invalid 'parts' format for OpenAI: No text prompt found."
         )
@@ -59,8 +62,12 @@ def call_openai_endpoint(
 
     input_content = []
     image_detail = generation_config.get("image_detail")
-    for part in image_parts:
-        if (
+    for part in parts:
+        if "text" in part:
+            text = str(part.get("text") or "")
+            if text:
+                input_content.append({"type": "input_text", "text": text})
+        elif (
             "inline_data" in part
             and "data" in part["inline_data"]
             and "mime_type" in part["inline_data"]
@@ -75,8 +82,7 @@ def call_openai_endpoint(
                 image_item["detail"] = image_detail
             input_content.append(image_item)
         else:
-            log_message(f"Invalid image part format: {part}", always_print=True)
-    input_content.append({"type": "input_text", "text": text_part["text"]})
+            log_message("Invalid OpenAI content part format", always_print=True)
 
     payload = {
         "model": model_name,
@@ -151,7 +157,18 @@ def call_openai_endpoint(
 
             log_message("Processing OpenAI response", verbose=debug)
             try:
-                result = response.json()
+                try:
+                    result = response.json()
+                    if not isinstance(result, dict):
+                        raise ValueError("Expected an OpenAI response object")
+                except (ValueError, TypeError):
+                    emit_inspection("api_usage", provider="OpenAI", model=model_name,
+                                    response_id=None, usage=None)
+                    raise
+                # Record actual usage before parsing/returning text (including refusals).
+                emit_inspection("api_usage", provider="OpenAI", model=result.get("model") or model_name,
+                                service_tier=result.get("service_tier"),
+                                response_id=result.get("id"), usage=result.get("usage"))
 
                 # Prefer convenience field if available
                 output_text = result.get("output_text")
@@ -191,7 +208,7 @@ def call_openai_endpoint(
 
         except requests.exceptions.HTTPError as e:
             status_code = e.response.status_code
-            error_text = e.response.text[:500]
+            error_text = e.response.text.replace(api_key, "[redacted]")[:500]
 
             if status_code == 429 and attempt < max_retries:
                 log_message(
@@ -211,16 +228,29 @@ def call_openai_endpoint(
                 raise TranslationError(f"OpenAI API HTTP Error: {error_reason}") from e
 
         except requests.exceptions.RequestException as e:
+            safe_error = str(e).replace(api_key, "[redacted]")
+            if isinstance(e, requests.exceptions.ReadTimeout):
+                # The request reached OpenAI, which may still finish and bill it.
+                # Sending it again would pay for the same page twice.
+                emit_inspection("api_usage", provider="OpenAI", model=model_name,
+                                response_id=None, usage=None)
+                waited = timeout[1] if isinstance(timeout, tuple) else timeout
+                raise TranslationError(
+                    f"OpenAI did not reply within {waited:g} seconds. The request was not sent again, "
+                    "because OpenAI may still finish and bill it."
+                ) from e
             if attempt < max_retries:
                 log_message(
-                    f"Connection error, retrying in {current_delay:.1f}s: {str(e)}",
+                    f"Connection error, retrying in {current_delay:.1f}s: {safe_error}",
                     verbose=debug,
                 )
                 time.sleep(current_delay)
                 continue
             else:
+                emit_inspection("api_usage", provider="OpenAI", model=model_name,
+                                response_id=None, usage=None)
                 raise TranslationError(
-                    f"OpenAI API Connection Error after retries: {str(e)}"
+                    f"OpenAI API Connection Error after retries: {safe_error}"
                 ) from e
 
     raise TranslationError(

@@ -1,3 +1,5 @@
+# Modified from meangrinch/MangaTranslator v1.20.2 (Apache-2.0).
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -7,6 +9,7 @@ import torch
 from PIL import Image
 
 from core.caching import get_cache
+from core.inspection import emit_inspection
 from core.device import get_best_device
 from core.ml.model_manager import ModelType, get_model_manager
 from utils.exceptions import ImageProcessingError, ModelError
@@ -16,7 +19,11 @@ from utils.logging import log_message
 IOA_THRESHOLD = 0.50  # 50% IoA threshold for conjoined bubble detection
 SAM_MASK_THRESHOLD = 0.5  # SAM2 mask binarization threshold
 IOA_OVERLAP_THRESHOLD = 0.5  # IoA threshold for general overlap detection between boxes
-IOU_DUPLICATE_THRESHOLD = 0.7  # IoU threshold for duplicate primary detection
+IOU_DUPLICATE_THRESHOLD = 0.5  # IoU threshold for duplicate primary detection
+CONJOINED_CHILD_PAIR_MAX_IOU = 0.12  # Higher overlap usually means one bubble was split twice
+CONJOINED_CHILD_PAIR_MAX_SMALLER_IOA = (
+    0.35  # Reject child pairs that cover too much of each other
+)
 OSB_TEXT_MATCH_IOA_THRESHOLD = (
     0.2  # Minimum text-box overlap ratio for bubble assignment
 )
@@ -29,9 +36,40 @@ MIN_OVERLAP_SPLIT_SHARE = 0.08  # Minimum share of overlap zone kept by each chi
 SYNTHETIC_CONJOINED_IOA_THRESHOLD = (
     0.15  # Primary bbox overlap signaling a split conjoined bubble
 )
+SYNTHETIC_CONJOINED_SMALL_EDGE_MAX_SMALL_IOA = 0.20
+SYNTHETIC_CONJOINED_SMALL_EDGE_MAX_LARGE_IOA = 0.01
+SYNTHETIC_CONJOINED_SMALL_EDGE_MIN_AREA_RATIO = 10.0
+SYNTHETIC_CONJOINED_THIN_EDGE_MAX_RATIO = 0.20
+SYNTHETIC_CONJOINED_THIN_EDGE_MIN_LONG_RATIO = 0.60
+SYNTHETIC_CONJOINED_SFX_BLACK_RATIO_THRESHOLD = 0.20
+SYNTHETIC_CONJOINED_SFX_CORE_INSET_RATIO = 0.08
+SYNTHETIC_CONJOINED_SFX_BLACK_THRESHOLD = 80
+VERTICAL_SPLIT_CHILD_MIN_ASPECT = 2.30
+VERTICAL_SPLIT_UNION_MIN_ASPECT = 3.40
+VERTICAL_SPLIT_MIN_X_OVERLAP_RATIO = 0.75
+VERTICAL_SPLIT_MAX_CENTER_X_DELTA_RATIO = 0.22
+VERTICAL_SPLIT_MAX_UNION_WIDTH_RATIO = 1.35
+VERTICAL_SPLIT_MIN_Y_OVERLAP_RATIO = 0.18
+VERTICAL_SPLIT_MIN_CENTER_Y_DELTA_RATIO = 0.25
+VERTICAL_SPLIT_MIN_UNION_HEIGHT_GAIN = 1.20
+SIMPLE_TEXT_SPLIT_MIN_BOX_MASK_RATIO = 0.45
+SIMPLE_TEXT_SPLIT_MIN_CENTER_DISTANCE_RATIO = 0.25
+SIMPLE_TEXT_SPLIT_MAX_TEXT_OVERLAP_RATIO = 0.10
+SIMPLE_TEXT_SPLIT_MAX_NECK_RATIO = 0.30
+SIMPLE_TEXT_SPLIT_MIN_CHILD_AREA_RATIO = 0.18
 AXIS_DOMINANCE_RATIO = (
     3.0  # Center-offset ratio to classify a box pair as axis-aligned (~18° cone)
 )
+
+
+ORPHAN_CONJOINED_CHILD_MIN_SUPPORT_IOA = 0.75
+ORPHAN_CONJOINED_PARENT_MIN_LINK_IOA = 0.30
+CONJOINED_TEXT_RESCUE_MIN_PARENT_MASK_IOA = 0.45
+CONJOINED_TEXT_RESCUE_MIN_CENTER_DISTANCE_RATIO = 0.16
+CONJOINED_TEXT_RESCUE_MAX_CHILD_OVERLAP_IOA = 0.35
+CONJOINED_TEXT_RESCUE_MAX_PARENT_AREA_RATIO = 0.55
+CONJOINED_TEXT_RESCUE_PAD_X_RATIO = 0.35
+CONJOINED_TEXT_RESCUE_PAD_Y_RATIO = 0.18
 
 
 def _box_contains(inner, outer) -> bool:
@@ -104,6 +142,218 @@ def _text_box_meaningfully_matches_box(t_box, b_box) -> bool:
     )
 
 
+def _expand_split_child_bbox_to_text_support(
+    bbox,
+    split_mask,
+    text_boxes,
+    neighbor_bboxes,
+    image_size,
+) -> tuple[int, int, int, int]:
+    """Expand a split child bbox only where its own mask and text require it."""
+    x0, y0, x1, y1 = [int(round(float(value))) for value in bbox]
+    mask_x0, mask_y0, mask_x1, mask_y1 = _mask_to_bbox(split_mask, bbox)
+    image_width, image_height = image_size
+    text_box_rows = [] if text_boxes is None else text_boxes
+    matched_text_boxes = [
+        tuple(float(value) for value in text_box[:4])
+        for text_box in text_box_rows
+        if len(text_box) >= 4
+        and _text_box_meaningfully_matches_box(text_box[:4], (x0, y0, x1, y1))
+    ]
+    if not matched_text_boxes:
+        return (x0, y0, x1, y1)
+
+    width = max(1, x1 - x0)
+    height = max(1, y1 - y0)
+    padding = max(4, min(12, int(round(min(width, height) * 0.04))))
+    support_x0 = min(box[0] for box in matched_text_boxes)
+    support_y0 = min(box[1] for box in matched_text_boxes)
+    support_x1 = max(box[2] for box in matched_text_boxes)
+    support_y1 = max(box[3] for box in matched_text_boxes)
+    neighbors = [tuple(float(value) for value in box) for box in neighbor_bboxes]
+
+    def _accept(candidate) -> bool:
+        current = (x0, y0, x1, y1)
+        current_overlap = sum(
+            _box_intersection_area(current, neighbor) for neighbor in neighbors
+        )
+        candidate_overlap = sum(
+            _box_intersection_area(candidate, neighbor) for neighbor in neighbors
+        )
+        return candidate_overlap <= current_overlap + 1.0
+
+    if mask_x0 < x0 and support_x0 <= x0 + padding:
+        candidate = (
+            max(0, max(mask_x0, int(np.floor(support_x0)) - padding)),
+            y0,
+            x1,
+            y1,
+        )
+        if _accept(candidate):
+            x0 = candidate[0]
+    if mask_x1 > x1 and support_x1 >= x1 - padding:
+        candidate = (
+            x0,
+            y0,
+            min(image_width, min(mask_x1, int(np.ceil(support_x1)) + padding)),
+            y1,
+        )
+        if _accept(candidate):
+            x1 = candidate[2]
+    if mask_y0 < y0 and support_y0 <= y0 + padding:
+        candidate = (
+            x0,
+            max(0, max(mask_y0, int(np.floor(support_y0)) - padding)),
+            x1,
+            y1,
+        )
+        if _accept(candidate):
+            y0 = candidate[1]
+    if mask_y1 > y1 and support_y1 >= y1 - padding:
+        candidate = (
+            x0,
+            y0,
+            x1,
+            min(image_height, min(mask_y1, int(np.ceil(support_y1)) + padding)),
+        )
+        if _accept(candidate):
+            y1 = candidate[3]
+
+    return (x0, y0, x1, y1)
+
+
+def _text_box_center(text_box) -> tuple[float, float]:
+    x0, y0, x1, y1 = [float(value) for value in text_box[:4]]
+    return (x0 + x1) / 2.0, (y0 + y1) / 2.0
+
+
+def _text_box_mask_ioa(mask: np.ndarray, text_box) -> float:
+    mask_bool = np.asarray(mask) > 0
+    if mask_bool.ndim == 3:
+        mask_bool = mask_bool[..., 0]
+    if mask_bool.ndim != 2 or not np.any(mask_bool):
+        return 0.0
+
+    img_h, img_w = mask_bool.shape
+    x0, y0, x1, y1 = [float(value) for value in text_box[:4]]
+    ix0 = max(0, min(img_w, int(np.floor(x0))))
+    iy0 = max(0, min(img_h, int(np.floor(y0))))
+    ix1 = max(ix0, min(img_w, int(np.ceil(x1))))
+    iy1 = max(iy0, min(img_h, int(np.ceil(y1))))
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    text_area = max(1.0, float((ix1 - ix0) * (iy1 - iy0)))
+    return float(np.count_nonzero(mask_bool[iy0:iy1, ix0:ix1])) / text_area
+
+
+def _rescue_unmatched_conjoined_text_boxes(
+    parent_mask: np.ndarray,
+    parent_box,
+    group_boxes: list,
+    group_osb: Optional[np.ndarray],
+    image_size: tuple[int, int],
+    *,
+    device,
+    dtype,
+    verbose: bool = False,
+) -> list[torch.Tensor]:
+    """Promote orphan OCR text inside a conjoined parent into extra child seeds."""
+    if parent_mask is None or group_osb is None or len(group_osb) == 0:
+        return []
+    if len(group_boxes) < 2:
+        return []
+
+    mask_bool = np.asarray(parent_mask) > 0
+    if mask_bool.ndim == 3:
+        mask_bool = mask_bool[..., 0]
+    if mask_bool.ndim != 2 or not np.any(mask_bool):
+        return []
+
+    img_w, img_h = image_size
+    px0, py0, px1, py1 = [
+        float(value) for value in (
+            parent_box.tolist() if hasattr(parent_box, "tolist") else parent_box
+        )
+    ]
+    parent_area = max(1.0, (px1 - px0) * (py1 - py0))
+    existing_boxes = [
+        tuple(float(value) for value in (
+            box.tolist() if hasattr(box, "tolist") else box
+        ))
+        for box in group_boxes
+    ]
+    existing_centers = [_text_box_center(box) for box in existing_boxes]
+    rescue_boxes: list[torch.Tensor] = []
+    rescue_float_boxes: list[tuple[float, float, float, float]] = []
+
+    for text_box_row in group_osb:
+        text_box = tuple(float(value) for value in text_box_row[:4])
+        text_area = _box_area(text_box)
+        if text_area <= 0.0 or text_area / parent_area > CONJOINED_TEXT_RESCUE_MAX_PARENT_AREA_RATIO:
+            continue
+        if any(_text_box_meaningfully_matches_box(text_box, box) for box in existing_boxes):
+            continue
+
+        text_cx, text_cy = _text_box_center(text_box)
+        if not _point_in_box(text_cx, text_cy, (px0, py0, px1, py1)):
+            continue
+        cx = max(0, min(mask_bool.shape[1] - 1, int(round(text_cx))))
+        cy = max(0, min(mask_bool.shape[0] - 1, int(round(text_cy))))
+        mask_ioa = _text_box_mask_ioa(mask_bool, text_box)
+        if not mask_bool[cy, cx] and mask_ioa < CONJOINED_TEXT_RESCUE_MIN_PARENT_MASK_IOA:
+            continue
+
+        if existing_centers:
+            nearest_distance = min(
+                float(np.hypot(text_cx - ex, text_cy - ey))
+                for ex, ey in existing_centers
+            )
+            parent_diag = max(1.0, float(np.hypot(px1 - px0, py1 - py0)))
+            if nearest_distance < parent_diag * CONJOINED_TEXT_RESCUE_MIN_CENTER_DISTANCE_RATIO:
+                continue
+
+        text_w = max(1.0, text_box[2] - text_box[0])
+        text_h = max(1.0, text_box[3] - text_box[1])
+        pad_x = max(8.0, min((px1 - px0) * 0.16, text_w * CONJOINED_TEXT_RESCUE_PAD_X_RATIO))
+        pad_y = max(8.0, min((py1 - py0) * 0.14, text_h * CONJOINED_TEXT_RESCUE_PAD_Y_RATIO))
+        candidate = (
+            max(0.0, min(px1, text_box[0] - pad_x)),
+            max(0.0, min(py1, text_box[1] - pad_y)),
+            min(float(img_w), max(px0, text_box[2] + pad_x)),
+            min(float(img_h), max(py0, text_box[3] + pad_y)),
+        )
+        if candidate[2] <= candidate[0] or candidate[3] <= candidate[1]:
+            continue
+        candidate_area = _box_area(candidate)
+        if candidate_area <= 0.0 or candidate_area / parent_area > CONJOINED_TEXT_RESCUE_MAX_PARENT_AREA_RATIO:
+            continue
+
+        all_existing = existing_boxes + rescue_float_boxes
+        too_much_overlap = False
+        for other in all_existing:
+            overlap = _box_intersection_area(candidate, other)
+            if overlap <= 0.0:
+                continue
+            smaller_area = max(1.0, min(candidate_area, _box_area(other)))
+            if overlap / smaller_area > CONJOINED_TEXT_RESCUE_MAX_CHILD_OVERLAP_IOA:
+                too_much_overlap = True
+                break
+        if too_much_overlap:
+            continue
+
+        rescue_float_boxes.append(candidate)
+        rescue_boxes.append(torch.tensor(candidate, device=device, dtype=dtype))
+
+    if rescue_boxes:
+        log_message(
+            f"Rescued {len(rescue_boxes)} unmatched conjoined text box(es) as child bubble seed(s)",
+            verbose=verbose,
+            always_print=True,
+        )
+
+    return rescue_boxes
+
+
 def _get_nudge_box_corners(t_box) -> list[tuple[float, float]]:
     """Return a slightly inset box so detector padding does not overconstrain nudges."""
     x0, y0, x1, y1 = [float(v) for v in t_box[:4]]
@@ -136,9 +386,9 @@ def _expand_boxes_with_osb_text(
     hf_token: str,
     verbose: bool,
 ):
-    """Expand speech-bubble boxes to fully contain detected OSB text boxes."""
+    """Expand bubble boxes and return the exact OSB text boxes used."""
     if primary_boxes is None or len(primary_boxes) == 0:
-        return primary_boxes
+        return primary_boxes, None
 
     try:
         model_path = str(model_manager.model_paths[ModelType.YOLO_OSBTEXT])
@@ -149,13 +399,17 @@ def _expand_boxes_with_osb_text(
             _, osb_boxes, _ = cached
         else:
             osb_model = model_manager.load_yolo_osbtext(token=hf_token)
-            osb_results = osb_model(
-                image_cv,
-                conf=confidence,
-                device=device,
-                verbose=False,
-                imgsz=640,
-            )[0]
+            inference_lock = getattr(
+                model_manager, "yolo_osbtext_inference_lock", nullcontext()
+            )
+            with inference_lock:
+                osb_results = osb_model(
+                    image_cv,
+                    conf=confidence,
+                    device=device,
+                    verbose=False,
+                    imgsz=768,
+                )[0]
             osb_boxes = (
                 osb_results.boxes.xyxy
                 if osb_results.boxes is not None
@@ -169,10 +423,14 @@ def _expand_boxes_with_osb_text(
             cache.set_yolo_detection(cache_key, (osb_results, osb_boxes, osb_confs))
 
         if osb_boxes is None or len(osb_boxes) == 0:
-            return primary_boxes
+            return primary_boxes, None
 
         pb_np = primary_boxes.detach().cpu().numpy()
-        osb_np = osb_boxes.detach().cpu().numpy()
+        osb_np = (
+            osb_boxes.detach().cpu().numpy()
+            if hasattr(osb_boxes, "detach")
+            else np.asarray(osb_boxes)
+        )
 
         for t_box in osb_np:
             best_idx = None
@@ -201,12 +459,13 @@ def _expand_boxes_with_osb_text(
                 max(b[3], t_box[3]),
             ]
 
-        return torch.tensor(
+        expanded_boxes = torch.tensor(
             pb_np, device=primary_boxes.device, dtype=primary_boxes.dtype
         )
+        return expanded_boxes, osb_np
     except Exception as e:
         log_message(f"OSB text verification skipped: {e}", verbose=verbose)
-        return primary_boxes
+        return primary_boxes, None
 
 
 def _calculate_ioa(box_inner, box_outer):
@@ -222,6 +481,285 @@ def _calculate_iou(box_a, box_b):
     intersection = _box_intersection_area(box_a, box_b)
     union = _box_area(box_a) + _box_area(box_b) - intersection
     return intersection / union if union > 0 else 0.0
+
+
+def _is_small_edge_overlap_pair(box_a, box_b) -> bool:
+    """Reject weak overlaps between a much larger bubble and a small box."""
+    area_a = _box_area(box_a)
+    area_b = _box_area(box_b)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return False
+
+    small_area = min(area_a, area_b)
+    large_area = max(area_a, area_b)
+    if large_area / small_area < SYNTHETIC_CONJOINED_SMALL_EDGE_MIN_AREA_RATIO:
+        return False
+
+    intersection = _box_intersection_area(box_a, box_b)
+    if intersection <= 0.0:
+        return False
+
+    small_ioa = intersection / small_area
+    large_ioa = intersection / large_area
+    return (
+        small_ioa <= SYNTHETIC_CONJOINED_SMALL_EDGE_MAX_SMALL_IOA
+        and large_ioa <= SYNTHETIC_CONJOINED_SMALL_EDGE_MAX_LARGE_IOA
+    )
+
+
+def _thin_edge_overlap_ratios(box_a, box_b) -> Optional[Tuple[float, float]]:
+    """Return overlap width/height shares when two boxes touch along one edge."""
+    ax0, ay0, ax1, ay1 = [float(v) for v in box_a]
+    bx0, by0, bx1, by1 = [float(v) for v in box_b]
+
+    aw = max(1.0, ax1 - ax0)
+    ah = max(1.0, ay1 - ay0)
+    bw = max(1.0, bx1 - bx0)
+    bh = max(1.0, by1 - by0)
+
+    overlap_w = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    overlap_h = max(0.0, min(ay1, by1) - max(ay0, by0))
+    if overlap_w <= 0.0 or overlap_h <= 0.0:
+        return None
+
+    return overlap_w / max(1.0, min(aw, bw)), overlap_h / max(1.0, min(ah, bh))
+
+
+def _is_thin_edge_overlap_pair(box_a, box_b) -> bool:
+    """Return True when boxes only overlap as a narrow edge contact."""
+    ratios = _thin_edge_overlap_ratios(box_a, box_b)
+    if ratios is None:
+        return False
+
+    width_share, height_share = ratios
+    return (
+        width_share <= SYNTHETIC_CONJOINED_THIN_EDGE_MAX_RATIO
+        and height_share >= SYNTHETIC_CONJOINED_THIN_EDGE_MIN_LONG_RATIO
+    ) or (
+        height_share <= SYNTHETIC_CONJOINED_THIN_EDGE_MAX_RATIO
+        and width_share >= SYNTHETIC_CONJOINED_THIN_EDGE_MIN_LONG_RATIO
+    )
+
+
+def _box_black_stroke_ratio(image_cv, box) -> float:
+    """Measure dense black ink inside a box while ignoring its outer border."""
+    if image_cv is None:
+        return 0.0
+
+    img_h, img_w = image_cv.shape[:2]
+    x0, y0, x1, y1 = [int(round(float(v))) for v in box]
+    x0 = max(0, min(img_w, x0))
+    x1 = max(0, min(img_w, x1))
+    y0 = max(0, min(img_h, y0))
+    y1 = max(0, min(img_h, y1))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+
+    crop = image_cv[y0:y1, x0:x1]
+    crop_h, crop_w = crop.shape[:2]
+    inset_x = max(2, int(crop_w * SYNTHETIC_CONJOINED_SFX_CORE_INSET_RATIO))
+    inset_y = max(2, int(crop_h * SYNTHETIC_CONJOINED_SFX_CORE_INSET_RATIO))
+    if crop_w > inset_x * 2 and crop_h > inset_y * 2:
+        crop = crop[inset_y : crop_h - inset_y, inset_x : crop_w - inset_x]
+
+    if crop.ndim == 3:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop
+    if gray.size == 0:
+        return 0.0
+
+    return float(np.mean(gray < SYNTHETIC_CONJOINED_SFX_BLACK_THRESHOLD))
+
+
+def _is_vertically_split_single_bubble_pair(box_a, box_b) -> bool:
+    """Return True when two primary boxes look like slices of one tall bubble."""
+    ax0, ay0, ax1, ay1 = [float(v) for v in box_a]
+    bx0, by0, bx1, by1 = [float(v) for v in box_b]
+
+    aw = max(1.0, ax1 - ax0)
+    ah = max(1.0, ay1 - ay0)
+    bw = max(1.0, bx1 - bx0)
+    bh = max(1.0, by1 - by0)
+    if min(ah / aw, bh / bw) < VERTICAL_SPLIT_CHILD_MIN_ASPECT:
+        return False
+
+    union_w = max(ax1, bx1) - min(ax0, bx0)
+    union_h = max(ay1, by1) - min(ay0, by0)
+    if union_w <= 0.0 or union_h <= 0.0:
+        return False
+    if union_h / union_w < VERTICAL_SPLIT_UNION_MIN_ASPECT:
+        return False
+    if union_h / max(ah, bh) < VERTICAL_SPLIT_MIN_UNION_HEIGHT_GAIN:
+        return False
+
+    x_overlap = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    y_overlap = max(0.0, min(ay1, by1) - max(ay0, by0))
+    if x_overlap / max(1.0, min(aw, bw)) < VERTICAL_SPLIT_MIN_X_OVERLAP_RATIO:
+        return False
+    if y_overlap / max(1.0, min(ah, bh)) < VERTICAL_SPLIT_MIN_Y_OVERLAP_RATIO:
+        return False
+
+    center_x_delta = abs(((ax0 + ax1) / 2.0) - ((bx0 + bx1) / 2.0))
+    if center_x_delta / max(aw, bw) > VERTICAL_SPLIT_MAX_CENTER_X_DELTA_RATIO:
+        return False
+
+    center_y_delta = abs(((ay0 + ay1) / 2.0) - ((by0 + by1) / 2.0))
+    if center_y_delta / max(1.0, min(ah, bh)) < VERTICAL_SPLIT_MIN_CENTER_Y_DELTA_RATIO:
+        return False
+
+    if union_w / max(aw, bw) > VERTICAL_SPLIT_MAX_UNION_WIDTH_RATIO:
+        return False
+
+    return True
+
+
+def _primary_group_should_merge_as_single_vertical_bubble(
+    primary_boxes, member_indices: list[int]
+) -> bool:
+    """Conservatively identify one tall speech bubble detected as two slices."""
+    if len(member_indices) != 2:
+        return False
+    box_a = primary_boxes[member_indices[0]].tolist()
+    box_b = primary_boxes[member_indices[1]].tolist()
+    return _is_vertically_split_single_bubble_pair(box_a, box_b)
+
+
+def _secondary_boxes_are_separable(
+    secondary_boxes, secondary_indices: list[int]
+) -> bool:
+    """Return False when secondary boxes look like duplicate slices of one bubble."""
+    for pos_a in range(len(secondary_indices)):
+        box_a = secondary_boxes[secondary_indices[pos_a]].tolist()
+        area_a = _box_area(box_a)
+        for pos_b in range(pos_a + 1, len(secondary_indices)):
+            box_b = secondary_boxes[secondary_indices[pos_b]].tolist()
+            area_b = _box_area(box_b)
+            intersection = _box_intersection_area(box_a, box_b)
+            if intersection <= 0.0:
+                continue
+            iou = _calculate_iou(box_a, box_b)
+            smaller_ioa = intersection / max(1.0, min(area_a, area_b))
+            if (
+                iou > CONJOINED_CHILD_PAIR_MAX_IOU
+                or smaller_ioa > CONJOINED_CHILD_PAIR_MAX_SMALLER_IOA
+            ):
+                return False
+    return True
+
+
+def _rescue_orphan_conjoined_children(
+    primary_boxes,
+    secondary_boxes,
+    conjoined_indices: list,
+    processed_secondary_indices: set[int],
+    ioa_threshold: float,
+    verbose: bool,
+) -> None:
+    """Attach missed secondary text bubbles when a rejected parent proves linkage."""
+    if not conjoined_indices or len(secondary_boxes) == 0:
+        return
+
+    try:
+        primary_box_lists = [box.tolist() for box in primary_boxes]
+        secondary_box_lists = [box.tolist() for box in secondary_boxes]
+    except Exception:
+        return
+
+    conjoined_primary_indices = {int(parent_idx) for parent_idx, _ in conjoined_indices}
+    rescue_count = 0
+
+    for orphan_idx, orphan_box in enumerate(secondary_box_lists):
+        if orphan_idx in processed_secondary_indices:
+            continue
+
+        best_match = None
+        for support_primary_idx, support_primary_box in enumerate(primary_box_lists):
+            if support_primary_idx in conjoined_primary_indices:
+                continue
+
+            support_ioa = _calculate_ioa(orphan_box, support_primary_box)
+            if support_ioa < ORPHAN_CONJOINED_CHILD_MIN_SUPPORT_IOA:
+                continue
+
+            for group_pos, (parent_idx, child_indices) in enumerate(conjoined_indices):
+                if orphan_idx in child_indices:
+                    continue
+
+                linked_child_count = 0
+                linked_child_ioa = 0.0
+                for child_idx in child_indices:
+                    child_ioa = _calculate_ioa(
+                        secondary_box_lists[child_idx],
+                        support_primary_box,
+                    )
+                    if child_ioa > ioa_threshold:
+                        linked_child_count += 1
+                        linked_child_ioa = max(linked_child_ioa, child_ioa)
+
+                if linked_child_count <= 0:
+                    continue
+
+                parent_box = primary_box_lists[int(parent_idx)]
+                parent_link_ioa = max(
+                    _calculate_ioa(support_primary_box, parent_box),
+                    _calculate_ioa(parent_box, support_primary_box),
+                )
+                if parent_link_ioa < ORPHAN_CONJOINED_PARENT_MIN_LINK_IOA:
+                    continue
+
+                candidate_indices = list(child_indices) + [orphan_idx]
+                if not _secondary_boxes_are_separable(
+                    secondary_boxes,
+                    candidate_indices,
+                ):
+                    continue
+
+                score = (
+                    support_ioa
+                    + parent_link_ioa
+                    + linked_child_ioa
+                    + float(linked_child_count) * 0.05
+                )
+                if best_match is None or score > best_match[0]:
+                    best_match = (
+                        score,
+                        group_pos,
+                        support_primary_idx,
+                        support_ioa,
+                        parent_link_ioa,
+                        linked_child_count,
+                    )
+
+        if best_match is None:
+            continue
+
+        (
+            _score,
+            group_pos,
+            support_primary_idx,
+            support_ioa,
+            parent_link_ioa,
+            linked_child_count,
+        ) = best_match
+        parent_idx, child_indices = conjoined_indices[group_pos]
+        conjoined_indices[group_pos] = (parent_idx, list(child_indices) + [orphan_idx])
+        processed_secondary_indices.add(orphan_idx)
+        rescue_count += 1
+        log_message(
+            "Rescued orphan conjoined text_bubble child "
+            f"{tuple(round(float(v), 1) for v in orphan_box)} via primary "
+            f"{support_primary_idx} "
+            f"(child_ioa={support_ioa:.2f}, parent_link={parent_link_ioa:.2f}, "
+            f"linked_children={linked_child_count})",
+            always_print=True,
+        )
+
+    if rescue_count:
+        log_message(
+            f"Rescued {rescue_count} orphan conjoined child bubble(s)",
+            verbose=verbose,
+        )
 
 
 def _deduplicate_primary_boxes(
@@ -350,7 +888,28 @@ def _match_text_boxes_to_bubbles(osb_text_boxes, boxes):
     return text_boxes_for
 
 
-def _categorize_detections(primary_boxes, secondary_boxes, ioa_threshold=IOA_THRESHOLD):
+def _serialize_text_boxes(text_boxes) -> list[tuple[float, float, float, float]]:
+    if text_boxes is None:
+        return []
+
+    serialized = []
+    for text_box in text_boxes:
+        try:
+            x0, y0, x1, y1 = [float(value) for value in text_box[:4]]
+        except (TypeError, ValueError):
+            continue
+        if x1 > x0 and y1 > y0:
+            serialized.append((x0, y0, x1, y1))
+    return serialized
+
+
+def _categorize_detections(
+    primary_boxes,
+    secondary_boxes,
+    ioa_threshold=IOA_THRESHOLD,
+    verbose=False,
+    filter_overlapping_children: bool = False,
+):
     """Categorize detections into simple and conjoined bubbles.
 
     Args:
@@ -381,9 +940,26 @@ def _categorize_detections(primary_boxes, secondary_boxes, ioa_threshold=IOA_THR
             if ioa > ioa_threshold:
                 contained_indices.append(j)
 
-        if len(contained_indices) >= 2:
+        if len(contained_indices) >= 2 and (
+            not filter_overlapping_children
+            or _secondary_boxes_are_separable(secondary_boxes, contained_indices)
+        ):
             conjoined_indices.append((i, contained_indices))
             processed_secondary_indices.update(contained_indices)
+        elif len(contained_indices) >= 2:
+            log_message(
+                "Skipping conjoined split: secondary child boxes overlap too much",
+                verbose=verbose,
+            )
+
+    _rescue_orphan_conjoined_children(
+        primary_boxes,
+        secondary_boxes,
+        conjoined_indices,
+        processed_secondary_indices,
+        ioa_threshold,
+        verbose,
+    )
 
     primary_simple_indices = []
     conjoined_primary_indices = {c[0] for c in conjoined_indices}
@@ -408,9 +984,45 @@ def _categorize_detections(primary_boxes, secondary_boxes, ioa_threshold=IOA_THR
     return conjoined_indices, primary_simple_indices
 
 
+def _has_conjoined_text_bubble_support(
+    primary_box,
+    secondary_boxes,
+    ioa_threshold=IOA_THRESHOLD,
+    min_children: int = 2,
+) -> bool:
+    """Keep a parent bubble when multiple text-bubble children support it."""
+    if secondary_boxes is None or len(secondary_boxes) < min_children:
+        return False
+
+    try:
+        primary_values = (
+            primary_box.tolist() if hasattr(primary_box, "tolist") else list(primary_box)
+        )
+    except (TypeError, ValueError):
+        return False
+
+    child_count = 0
+    for secondary_box in secondary_boxes:
+        try:
+            secondary_values = (
+                secondary_box.tolist()
+                if hasattr(secondary_box, "tolist")
+                else list(secondary_box)
+            )
+        except (TypeError, ValueError):
+            continue
+        if _calculate_ioa(secondary_values, primary_values) > ioa_threshold:
+            child_count += 1
+            if child_count >= min_children:
+                return True
+
+    return False
+
+
 def _detect_overlapping_primaries(
     primary_boxes,
     simple_indices,
+    image_cv=None,
     ioa_threshold=SYNTHETIC_CONJOINED_IOA_THRESHOLD,
     verbose=False,
 ):
@@ -447,10 +1059,40 @@ def _detect_overlapping_primaries(
             box_a = primary_boxes[idx_a].tolist()
             box_b = primary_boxes[idx_b].tolist()
 
+            if _is_small_edge_overlap_pair(box_a, box_b):
+                log_message(
+                    "Skipping synthetic conjoined weak edge overlap "
+                    f"{tuple(round(float(v), 1) for v in box_a)} vs "
+                    f"{tuple(round(float(v), 1) for v in box_b)}",
+                    verbose=verbose,
+                )
+                continue
+
             if (
                 _calculate_ioa(box_a, box_b) > ioa_threshold
                 or _calculate_ioa(box_b, box_a) > ioa_threshold
             ):
+                if image_cv is not None and _is_thin_edge_overlap_pair(box_a, box_b):
+                    black_a = _box_black_stroke_ratio(image_cv, box_a)
+                    black_b = _box_black_stroke_ratio(image_cv, box_b)
+                    if (
+                        max(black_a, black_b)
+                        >= SYNTHETIC_CONJOINED_SFX_BLACK_RATIO_THRESHOLD
+                    ):
+                        ratios = _thin_edge_overlap_ratios(box_a, box_b)
+                        width_share, height_share = (
+                            ratios if ratios is not None else (0.0, 0.0)
+                        )
+                        log_message(
+                            "Skipping synthetic conjoined SFX-like edge overlap "
+                            f"{tuple(round(float(v), 1) for v in box_a)} vs "
+                            f"{tuple(round(float(v), 1) for v in box_b)} "
+                            f"(overlap_w={width_share:.2f}, "
+                            f"overlap_h={height_share:.2f}, "
+                            f"black={black_a:.2f}/{black_b:.2f})",
+                            always_print=True,
+                        )
+                        continue
                 union(idx_a, idx_b)
                 has_overlap = True
 
@@ -585,6 +1227,48 @@ def _build_rect_mask_from_box(box, img_h: int, img_w: int) -> np.ndarray:
     if x1 > x0 and y1 > y0:
         mask[y0:y1, x0:x1] = 255
     return mask
+
+
+def _build_primary_member_union_mask(
+    primary_results,
+    primary_sources: list[Tuple[str, int]],
+    member_indices: list[int],
+    member_boxes,
+    img_h: int,
+    img_w: int,
+) -> Optional[np.ndarray]:
+    """Build a single mask from the YOLO masks of split primary detections."""
+    if not member_indices:
+        return None
+
+    union_mask = np.zeros((img_h, img_w), dtype=bool)
+    used_any = False
+
+    for member_idx, member_box in zip(member_indices, member_boxes):
+        mask = None
+        try:
+            source, orig_idx = primary_sources[member_idx]
+            if source == "primary":
+                mask = _fallback_to_yolo_mask(primary_results, orig_idx, "binary")
+        except Exception:
+            mask = None
+
+        if mask is not None:
+            mask_arr = np.asarray(mask)
+            if mask_arr.ndim == 3:
+                mask_arr = mask_arr[..., 0]
+            if mask_arr.shape[:2] == (img_h, img_w):
+                union_mask |= mask_arr > 0
+                used_any = True
+                continue
+
+        rect_mask = _build_rect_mask_from_box(member_box, img_h, img_w) > 0
+        union_mask |= rect_mask
+        used_any = True
+
+    if not used_any:
+        return None
+    return union_mask.astype(np.uint8) * 255
 
 
 def _get_group_osb_text_boxes(
@@ -1059,6 +1743,111 @@ def _split_conjoined_mask(
     return _expand_resolved_masks_within_parent(base_mask, resolved_masks)
 
 
+def _split_simple_mask_at_text_neck(
+    parent_mask: np.ndarray,
+    text_boxes,
+    *,
+    verbose: bool = False,
+) -> Optional[list[np.ndarray]]:
+    """Split a missed two-bubble merge only when a deep mask neck separates text."""
+    boxes = _serialize_text_boxes(text_boxes)
+    if len(boxes) != 2:
+        return None
+
+    mask = np.where(np.asarray(parent_mask) > 0, 255, 0).astype(np.uint8)
+    if mask.ndim == 3:
+        mask = mask[..., 0]
+    if not np.any(mask):
+        return None
+
+    height, width = mask.shape
+    centers = []
+    box_peaks = []
+    distance_input = np.zeros((height + 2, width + 2), dtype=np.uint8)
+    distance_input[1:-1, 1:-1] = mask
+    distance_map = cv2.distanceTransform(
+        distance_input, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )[1:-1, 1:-1]
+
+    for box in boxes:
+        x0, y0, x1, y1 = box
+        ix0 = max(0, min(width - 1, int(np.floor(x0))))
+        iy0 = max(0, min(height - 1, int(np.floor(y0))))
+        ix1 = max(ix0 + 1, min(width, int(np.ceil(x1))))
+        iy1 = max(iy0 + 1, min(height, int(np.ceil(y1))))
+        box_area = max(1, (ix1 - ix0) * (iy1 - iy0))
+        inside_ratio = float(np.count_nonzero(mask[iy0:iy1, ix0:ix1])) / box_area
+        if inside_ratio < SIMPLE_TEXT_SPLIT_MIN_BOX_MASK_RATIO:
+            return None
+
+        center_x = float((x0 + x1) / 2.0)
+        center_y = float((y0 + y1) / 2.0)
+        cx = max(0, min(width - 1, int(round(center_x))))
+        cy = max(0, min(height - 1, int(round(center_y))))
+        if mask[cy, cx] == 0:
+            return None
+        centers.append((center_x, center_y))
+        box_peaks.append(float(np.max(distance_map[iy0:iy1, ix0:ix1])))
+
+    overlap = _box_intersection_area(boxes[0], boxes[1])
+    smaller_area = max(1.0, min(_box_area(boxes[0]), _box_area(boxes[1])))
+    if overlap / smaller_area > SIMPLE_TEXT_SPLIT_MAX_TEXT_OVERLAP_RATIO:
+        return None
+
+    _mask_x, _mask_y, mask_w, mask_h = cv2.boundingRect(mask)
+    mask_diagonal = float(np.hypot(mask_w, mask_h))
+    center_distance = float(
+        np.hypot(
+            centers[1][0] - centers[0][0],
+            centers[1][1] - centers[0][1],
+        )
+    )
+    if center_distance < mask_diagonal * SIMPLE_TEXT_SPLIT_MIN_CENTER_DISTANCE_RATIO:
+        return None
+    if min(box_peaks) < 8.0:
+        return None
+
+    center_a = np.asarray(centers[0], dtype=np.float32)
+    center_b = np.asarray(centers[1], dtype=np.float32)
+    neck_values = []
+    for ratio in np.linspace(0.20, 0.80, 61):
+        point = center_a * (1.0 - ratio) + center_b * ratio
+        px = max(0, min(width - 1, int(round(float(point[0])))))
+        py = max(0, min(height - 1, int(round(float(point[1])))))
+        neck_values.append(float(distance_map[py, px]))
+    neck_depth = min(neck_values)
+    neck_ratio = neck_depth / max(1.0, min(box_peaks))
+    if neck_ratio > SIMPLE_TEXT_SPLIT_MAX_NECK_RATIO:
+        return None
+
+    split_masks = _split_conjoined_mask(
+        mask,
+        boxes,
+        verbose=verbose,
+        osb_text_boxes=np.asarray(boxes, dtype=np.float32),
+    )
+    if len(split_masks) != 2:
+        return None
+
+    parent_area = max(1, int(np.count_nonzero(mask)))
+    for index, child_mask in enumerate(split_masks):
+        child_area = int(np.count_nonzero(child_mask))
+        if child_area < parent_area * SIMPLE_TEXT_SPLIT_MIN_CHILD_AREA_RATIO:
+            return None
+        cx = max(0, min(width - 1, int(round(centers[index][0]))))
+        cy = max(0, min(height - 1, int(round(centers[index][1]))))
+        if child_mask[cy, cx] == 0:
+            return None
+
+    log_message(
+        "Split missed simple conjoined bubble from two text groups "
+        f"(neck={neck_depth:.1f}px, ratio={neck_ratio:.2f})",
+        verbose=verbose,
+        always_print=True,
+    )
+    return split_masks
+
+
 def _get_detection_metadata(
     source: str,
     orig_idx: int,
@@ -1117,6 +1906,30 @@ def _build_segmentation_detections(
 ):
     """Build final detections from masks, including conjoined-mask partitioning."""
     detections = []
+    simple_text_boxes = (
+        _match_text_boxes_to_bubbles(osb_text_boxes_np, primary_boxes)
+        if osb_text_boxes_np is not None and len(osb_text_boxes_np) > 0
+        else {}
+    )
+
+    def _usable_parent_clean_mask(mask, parent_box) -> Optional[np.ndarray]:
+        if mask is None:
+            return None
+        mask_arr = np.asarray(mask)
+        if mask_arr.ndim == 3:
+            mask_arr = mask_arr[..., 0]
+        if mask_arr.ndim != 2 or not np.any(mask_arr > 0):
+            return None
+
+        x0, y0, x1, y1 = (
+            parent_box.tolist() if hasattr(parent_box, "tolist") else parent_box
+        )
+        box_area = max(1.0, float((x1 - x0) * (y1 - y0)))
+        mask_area = float(np.count_nonzero(mask_arr > 0))
+        # Rectangular fallback masks are unsafe here: they can wipe panel art.
+        if mask_area / box_area > 0.92:
+            return None
+        return (mask_arr > 0).astype(np.uint8) * 255
 
     for idx in simple_indices:
         source, orig_idx = primary_sources[idx]
@@ -1139,6 +1952,38 @@ def _build_segmentation_detections(
         if sam_mask is None:
             sam_mask = _build_rect_mask_from_box(box, img_h, img_w)
 
+        serialized_text_boxes = _serialize_text_boxes(
+            simple_text_boxes.get(idx, [])
+        )
+        split_masks = _split_simple_mask_at_text_neck(
+            sam_mask,
+            serialized_text_boxes,
+            verbose=verbose,
+        )
+        if split_masks is not None:
+            parent_clean_mask = _usable_parent_clean_mask(sam_mask, box)
+            child_bboxes = [
+                _mask_to_bbox(child_mask, serialized_text_boxes[child_index])
+                for child_index, child_mask in enumerate(split_masks)
+            ]
+            for child_index, child_mask in enumerate(split_masks):
+                detection = {
+                    "bbox": child_bboxes[child_index],
+                    "confidence": conf,
+                    "class": cls_name,
+                    "sam_mask": child_mask,
+                    "text_boxes": [serialized_text_boxes[child_index]],
+                    "conjoined_neighbor_bboxes": [
+                        child_bbox
+                        for other_index, child_bbox in enumerate(child_bboxes)
+                        if other_index != child_index
+                    ],
+                }
+                if parent_clean_mask is not None:
+                    detection["conjoined_parent_mask"] = parent_clean_mask.copy()
+                detections.append(detection)
+            continue
+
         x0_f, y0_f, x1_f, y1_f = box.tolist()
         detections.append(
             {
@@ -1151,6 +1996,7 @@ def _build_segmentation_detections(
                 "confidence": conf,
                 "class": cls_name,
                 "sam_mask": sam_mask,
+                "text_boxes": serialized_text_boxes,
             }
         )
 
@@ -1184,8 +2030,34 @@ def _build_segmentation_detections(
         if parent_mask is None:
             parent_mask = _build_rect_mask_from_box(parent_box, img_h, img_w)
 
-        group_boxes = [secondary_boxes[s_idx] for s_idx in s_indices]
+        parent_clean_mask = _usable_parent_clean_mask(parent_mask, parent_box)
+
         group_osb = _get_group_osb_text_boxes(osb_text_boxes_np, grouping_parent_box)
+        group_boxes = [secondary_boxes[s_idx] for s_idx in s_indices]
+        group_entries = [
+            {"kind": "secondary", "secondary_index": s_idx} for s_idx in s_indices
+        ]
+        rescued_group_boxes = _rescue_unmatched_conjoined_text_boxes(
+            parent_mask,
+            grouping_parent_box,
+            group_boxes,
+            group_osb,
+            (img_w, img_h),
+            device=primary_boxes.device,
+            dtype=primary_boxes.dtype,
+            verbose=verbose,
+        )
+        if rescued_group_boxes:
+            group_boxes.extend(rescued_group_boxes)
+            group_entries.extend(
+                {"kind": "text_rescue", "secondary_index": None}
+                for _ in rescued_group_boxes
+            )
+        group_text_boxes = (
+            _match_text_boxes_to_bubbles(group_osb, group_boxes)
+            if group_osb is not None and len(group_osb) > 0
+            else {}
+        )
 
         # Prevent empty split masks when children fall outside the parent mask
         if parent_mask is not None:
@@ -1206,27 +2078,52 @@ def _build_segmentation_detections(
             group_bboxes.append(
                 (int(round(bx0)), int(round(by0)), int(round(bx1)), int(round(by1)))
             )
-
-        for local_idx, s_idx in enumerate(s_indices):
-            source, orig_idx = secondary_sources[s_idx]
-            box = secondary_boxes[s_idx]
-            conf, cls_name = _get_detection_metadata(
-                source,
-                orig_idx,
-                primary_results,
-                primary_model,
-                secondary_results,
-                conjoined_confidence,
+        raw_group_bboxes = list(group_bboxes)
+        group_bboxes = [
+            _expand_split_child_bbox_to_text_support(
+                bbox,
+                split_masks[local_idx],
+                group_text_boxes.get(local_idx, []),
+                [
+                    neighbor
+                    for neighbor_idx, neighbor in enumerate(raw_group_bboxes)
+                    if neighbor_idx != local_idx
+                ],
+                (img_w, img_h),
             )
+            for local_idx, bbox in enumerate(raw_group_bboxes)
+        ]
+
+        for local_idx, entry in enumerate(group_entries):
+            if entry["kind"] == "secondary":
+                s_idx = entry["secondary_index"]
+                source, orig_idx = secondary_sources[s_idx]
+                conf, cls_name = _get_detection_metadata(
+                    source,
+                    orig_idx,
+                    primary_results,
+                    primary_model,
+                    secondary_results,
+                    conjoined_confidence,
+                )
+            else:
+                conf, cls_name = conjoined_confidence, "text_bubble"
             detection = {
                 "bbox": group_bboxes[local_idx],
                 "confidence": conf,
                 "class": cls_name,
                 "sam_mask": split_masks[local_idx],
+                "text_boxes": _serialize_text_boxes(
+                    group_text_boxes.get(local_idx, [])
+                ),
             }
+            if parent_clean_mask is not None:
+                detection["conjoined_parent_mask"] = parent_clean_mask.copy()
             detection["conjoined_neighbor_bboxes"] = [
                 bbox for idx, bbox in enumerate(group_bboxes) if idx != local_idx
             ]
+            if entry["kind"] == "text_rescue":
+                detection["conjoined_text_rescue_child"] = True
             detections.append(detection)
 
     # Synthetic conjoined groups (primary-only, no parent YOLO detection)
@@ -1234,17 +2131,77 @@ def _build_segmentation_detections(
         parent_mask = sg.get("parent_mask")
         parent_box = sg["parent_box"]
         member_indices = sg["member_indices"]
+        merge_as_single = bool(sg.get("merge_as_single"))
+        group_boxes = [grouping_primary_boxes[idx] for idx in member_indices]
 
+        if parent_mask is None:
+            parent_mask = _build_primary_member_union_mask(
+                primary_results,
+                primary_sources,
+                member_indices,
+                group_boxes,
+                img_h,
+                img_w,
+            )
         if parent_mask is None:
             parent_mask = _build_rect_mask_from_box(parent_box, img_h, img_w)
 
-        group_boxes = [grouping_primary_boxes[idx] for idx in member_indices]
-        group_osb = _get_group_osb_text_boxes(osb_text_boxes_np, parent_box)
+        if merge_as_single:
+            px0, py0, px1, py1 = (
+                parent_box.tolist() if hasattr(parent_box, "tolist") else parent_box
+            )
+            parent_bbox = (
+                int(round(px0)),
+                int(round(py0)),
+                int(round(px1)),
+                int(round(py1)),
+            )
+            best_conf = -1.0
+            best_cls_name = "speech_bubble"
+            for p_idx in member_indices:
+                source, orig_idx = primary_sources[p_idx]
+                conf, cls_name = _get_detection_metadata(
+                    source,
+                    orig_idx,
+                    primary_results,
+                    primary_model,
+                    secondary_results,
+                    conjoined_confidence,
+                )
+                try:
+                    conf_value = float(conf)
+                except (TypeError, ValueError):
+                    conf_value = 0.0
+                if conf_value > best_conf:
+                    best_conf = conf_value
+                    best_cls_name = cls_name
 
-        if parent_mask is not None:
-            for box in group_boxes:
-                box_mask = _build_rect_mask_from_box(box, img_h, img_w) > 0
-                parent_mask = np.logical_or(parent_mask > 0, box_mask)
+            detections.append(
+                {
+                    "bbox": parent_bbox,
+                    "confidence": max(0.0, best_conf),
+                    "class": best_cls_name,
+                    "sam_mask": parent_mask,
+                    "text_boxes": _serialize_text_boxes(
+                        _get_group_osb_text_boxes(osb_text_boxes_np, parent_box)
+                    ),
+                    "synthetic_conjoined_parent": True,
+                }
+            )
+            continue
+
+        parent_clean_mask = _usable_parent_clean_mask(parent_mask, parent_box)
+
+        group_osb = _get_group_osb_text_boxes(osb_text_boxes_np, parent_box)
+        group_text_boxes = (
+            _match_text_boxes_to_bubbles(group_osb, group_boxes)
+            if group_osb is not None and len(group_osb) > 0
+            else {}
+        )
+
+        # Keep the segmentation contours. Adding each child's rectangle here
+        # turned an overlapping caption and jagged SFX bubble into a square
+        # protection/cleanup area, including unrelated background pixels.
 
         split_masks = _split_conjoined_mask(
             parent_mask,
@@ -1259,6 +2216,21 @@ def _build_segmentation_detections(
             group_bboxes.append(
                 (int(round(bx0)), int(round(by0)), int(round(bx1)), int(round(by1)))
             )
+        raw_group_bboxes = list(group_bboxes)
+        group_bboxes = [
+            _expand_split_child_bbox_to_text_support(
+                bbox,
+                split_masks[local_idx],
+                group_text_boxes.get(local_idx, []),
+                [
+                    neighbor
+                    for neighbor_idx, neighbor in enumerate(raw_group_bboxes)
+                    if neighbor_idx != local_idx
+                ],
+                (img_w, img_h),
+            )
+            for local_idx, bbox in enumerate(raw_group_bboxes)
+        ]
 
         for local_idx, p_idx in enumerate(member_indices):
             source, orig_idx = primary_sources[p_idx]
@@ -1275,10 +2247,16 @@ def _build_segmentation_detections(
                 "confidence": conf,
                 "class": cls_name,
                 "sam_mask": split_masks[local_idx],
+                "text_boxes": _serialize_text_boxes(
+                    group_text_boxes.get(local_idx, [])
+                ),
                 "conjoined_neighbor_bboxes": [
                     bbox for idx, bbox in enumerate(group_bboxes) if idx != local_idx
                 ],
+                "synthetic_conjoined_child": True,
             }
+            if parent_clean_mask is not None:
+                detection["conjoined_parent_mask"] = parent_clean_mask.copy()
             detections.append(detection)
 
     return detections
@@ -1298,6 +2276,8 @@ def detect_speech_bubbles(
     osb_text_verification: bool = False,
     osb_text_hf_token: str = "",
     bubble_detector_model: str = "yolo_1",
+    filter_overlapping_conjoined: bool = False,
+    collect_text_boxes: bool = False,
 ):
     """Detect speech bubbles using dual YOLO models and optional SAM2/SAM3 refinement.
 
@@ -1315,6 +2295,7 @@ def detect_speech_bubbles(
         conjoined_confidence (float): Confidence threshold for secondary YOLO model (conjoined bubble detection)
         osb_text_verification (bool): When True, expand bubble boxes to fully cover OSB text detections
         osb_text_hf_token (str): Optional token for gated model downloads (SAM3, OSB text)
+        collect_text_boxes (bool): Detect text boxes for cleaning without expanding bubble boxes
 
     Returns:
         tuple[list, list]: (speech bubble detections, text_free boxes from secondary model)
@@ -1359,14 +2340,18 @@ def detect_speech_bubbles(
         primary_results, primary_boxes = cached_yolo
     else:
         primary_imgsz = 1600 if bubble_detector_model == "yolo_2" else 640
-        primary_results = primary_model(
-            image_cv,
-            conf=confidence,
-            device=_device,
-            verbose=False,
-            imgsz=primary_imgsz,
-            retina_masks=True,
-        )[0]
+        inference_lock = getattr(
+            model_manager, "yolo_speech_bubble_inference_lock", nullcontext()
+        )
+        with inference_lock:
+            primary_results = primary_model(
+                image_cv,
+                conf=confidence,
+                device=_device,
+                verbose=False,
+                imgsz=primary_imgsz,
+                retina_masks=True,
+            )[0]
         primary_boxes = (
             primary_results.boxes.xyxy
             if primary_results.boxes is not None
@@ -1374,6 +2359,7 @@ def detect_speech_bubbles(
         )
         cache.set_yolo_detection(yolo_cache_key, (primary_results, primary_boxes))
 
+    emit_inspection("bubble_candidates", boxes=primary_boxes)
     primary_sources = [("primary", idx) for idx in range(len(primary_boxes))]
 
     # Remove duplicate primary detections using IoU-based NMS
@@ -1401,6 +2387,7 @@ def detect_speech_bubbles(
                 verbose=verbose,
             )
 
+    emit_inspection("bubble_deduplicated", boxes=primary_boxes)
     if len(primary_boxes) == 0:
         log_message("No detections found", verbose=verbose)
         return detections, text_free_boxes
@@ -1421,13 +2408,17 @@ def detect_speech_bubbles(
                 verbose=verbose,
             )
 
-            secondary_results = secondary_model(
-                image_cv,
-                conf=conjoined_confidence,
-                device=_device,
-                verbose=False,
-                imgsz=1024,
-            )[0]
+            inference_lock = getattr(
+                model_manager, "yolo_conjoined_inference_lock", nullcontext()
+            )
+            with inference_lock:
+                secondary_results = secondary_model(
+                    image_cv,
+                    conf=conjoined_confidence,
+                    device=_device,
+                    verbose=False,
+                    imgsz=1024,
+                )[0]
             secondary_boxes = (
                 secondary_results.boxes.xyxy
                 if secondary_results.boxes is not None
@@ -1526,6 +2517,7 @@ def detect_speech_bubbles(
             if text_free_boxes and len(primary_boxes) > 0:
                 indices_to_remove = []
                 primary_boxes_list = primary_boxes.tolist()
+                preserved_conjoined_count = 0
 
                 for i, p_box in enumerate(primary_boxes_list):
                     overlaps_text_free = False
@@ -1538,7 +2530,21 @@ def detect_speech_bubbles(
                             break
 
                     if overlaps_text_free:
+                        if _has_conjoined_text_bubble_support(
+                            p_box,
+                            secondary_boxes,
+                        ):
+                            preserved_conjoined_count += 1
+                            continue
                         indices_to_remove.append(i)
+
+                if preserved_conjoined_count:
+                    log_message(
+                        "Preserving "
+                        f"{preserved_conjoined_count} text_free-overlapping parent "
+                        "bubble(s) supported by multiple text-bubble children",
+                        always_print=True,
+                    )
 
                 if indices_to_remove:
                     action = (
@@ -1574,11 +2580,13 @@ def detect_speech_bubbles(
     if len(primary_boxes) == 0:
         return detections, text_free_boxes
 
+    emit_inspection("bubble_routing", boxes=primary_boxes,
+                    secondary_boxes=secondary_boxes, text_free_boxes=text_free_boxes)
     grouping_primary_boxes = primary_boxes.clone()
 
     osb_text_boxes_np = None
-    if osb_text_verification and len(primary_boxes) > 0:
-        primary_boxes = _expand_boxes_with_osb_text(
+    if (osb_text_verification or collect_text_boxes) and len(primary_boxes) > 0:
+        expanded_boxes, osb_text_boxes_np = _expand_boxes_with_osb_text(
             image_cv,
             image_pil,
             primary_boxes,
@@ -1589,17 +2597,20 @@ def detect_speech_bubbles(
             osb_text_hf_token,
             verbose,
         )
-        # Retrieve cached OSB text boxes for bisector nudge during overlap resolution
-        osb_text_boxes_np = _get_cached_osb_text_boxes(
-            cache, model_manager, image_pil, confidence
-        )
+        if osb_text_verification:
+            primary_boxes = expanded_boxes
 
+    emit_inspection("bubble_verified", boxes=primary_boxes, text_boxes=osb_text_boxes_np)
     conjoined_indices = []
     simple_indices = list(range(len(primary_boxes)))
     if len(secondary_boxes) > 0 and conjoined_detection:
         log_message("Categorizing detections (simple vs conjoined)...", verbose=verbose)
         conjoined_indices, simple_indices = _categorize_detections(
-            grouping_primary_boxes, secondary_boxes, ioa_threshold=IOA_THRESHOLD
+            grouping_primary_boxes,
+            secondary_boxes,
+            ioa_threshold=IOA_THRESHOLD,
+            verbose=verbose,
+            filter_overlapping_children=filter_overlapping_conjoined,
         )
         log_message(
             f"Found {len(simple_indices)} simple bubbles and {len(conjoined_indices)} conjoined groups",
@@ -1621,8 +2632,9 @@ def detect_speech_bubbles(
     synthetic_conjoined_groups: list[dict] = []
     if len(simple_indices) > 1:
         synth_groups, simple_indices = _detect_overlapping_primaries(
-            grouping_primary_boxes, simple_indices, verbose=verbose
+            grouping_primary_boxes, simple_indices, image_cv=image_cv, verbose=verbose
         )
+        merged_vertical_split_count = 0
         for member_indices in synth_groups:
             member_stack = grouping_primary_boxes[member_indices]
             parent_box = torch.cat(
@@ -1631,12 +2643,24 @@ def detect_speech_bubbles(
                     member_stack[:, 2:].max(dim=0).values,
                 ]
             )
+            merge_as_single = _primary_group_should_merge_as_single_vertical_bubble(
+                grouping_primary_boxes, member_indices
+            )
+            if merge_as_single:
+                merged_vertical_split_count += 1
             synthetic_conjoined_groups.append(
                 {
                     "member_indices": member_indices,
                     "parent_box": parent_box,
                     "parent_mask": None,
+                    "merge_as_single": merge_as_single,
                 }
+            )
+        if merged_vertical_split_count:
+            log_message(
+                "Merging "
+                f"{merged_vertical_split_count} vertically split primary bubble group(s)",
+                always_print=True,
             )
 
     if not use_sam:
@@ -1735,7 +2759,7 @@ def detect_speech_bubbles(
                 parts.append(f"{synth_parent_count} synthetic conjoined parents")
             if len(parts) > 1:
                 log_message(
-                    f"Processing {total_boxes} bubbles ({' + '.join(parts)})...",
+                    f"Processing {total_boxes} bubbles " f"({' + '.join(parts)})...",
                     verbose=verbose,
                 )
             else:
@@ -1888,13 +2912,17 @@ def detect_panels(
         raise ModelError(f"Error loading panel model: {e}")
 
     try:
-        results = panel_model(
-            image_cv,
-            conf=confidence,
-            device=_device,
-            verbose=False,
-            imgsz=640,
-        )[0]
+        inference_lock = getattr(
+            model_manager, "yolo_panel_inference_lock", nullcontext()
+        )
+        with inference_lock:
+            results = panel_model(
+                image_cv,
+                conf=confidence,
+                device=_device,
+                verbose=False,
+                imgsz=640,
+            )[0]
         boxes = results.boxes.xyxy if results.boxes is not None else torch.tensor([])
         classes = results.boxes.cls if results.boxes is not None else torch.tensor([])
 

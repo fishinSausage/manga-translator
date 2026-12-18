@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#8795ff"/>
+      <stop offset="1" stop-color="#4d58ca"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <path d="M43 76Q87 60 128 82Q169 60 213 76V202Q168 188 128 211Q88 188 43 202Z" fill="#343d98" opacity=".45"/>
+  <path d="M43 66Q87 50 128 72Q169 50 213 66V192Q168 178 128 201Q88 178 43 192Z" fill="#fff"/>
+  <path d="M128 73V199" stroke="#b7bffc" stroke-width="7"/>
+  <path d="M58 82Q83 74 111 84V121H58Z" fill="#737fe6"/>
+  <path d="M58 132H80V171L58 169ZM90 132H111V177L90 172Z" fill="#c5cbfa"/>
+  <path d="M146 145H194M146 161H184" stroke="#a2acf1" stroke-width="7" stroke-linecap="round"/>
+  <path d="M150 39H203Q219 39 219 55V99Q219 115 203 115H179L158 133V115H150Q134 115 134 99V55Q134 39 150 39Z" fill="#52dbc5" stroke="#5966cd" stroke-width="5"/>
+  <path d="M158 96L176 57L194 96M164 84H188" fill="none" stroke="#173c55" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

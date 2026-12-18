@@ -1,12 +1,27 @@
+# Modified from meangrinch/MangaTranslator v1.20.2 (Apache-2.0).
 import hashlib
 import pickle
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 from PIL import Image
 
 from utils.logging import log_message
+
+_benchmark_cache_disabled = ContextVar("benchmark_cache_disabled", default=False)
+
+
+@contextmanager
+def without_inference_cache():
+    """Measure fresh detection/inpainting without changing other sessions' policy."""
+    token = _benchmark_cache_disabled.set(True)
+    try:
+        yield
+    finally:
+        _benchmark_cache_disabled.reset(token)
 
 
 class UnifiedCache:
@@ -105,6 +120,8 @@ class UnifiedCache:
         Returns:
             Cached YOLO results or None if not found
         """
+        if _benchmark_cache_disabled.get():
+            return None
         with self._lock:
             return self._yolo_cache.get(cache_key)
 
@@ -177,6 +194,8 @@ class UnifiedCache:
         Returns:
             Cached SAM masks or None if not found
         """
+        if _benchmark_cache_disabled.get():
+            return None
         with self._lock:
             return self._sam_cache.get(cache_key)
 
@@ -228,6 +247,9 @@ class UnifiedCache:
         Returns:
             str: Cache key, or None if not deterministic
         """
+        if getattr(config, "glossary_enabled", False):
+            return None
+
         if not self._is_deterministic(config):
             return None
 
@@ -237,12 +259,14 @@ class UnifiedCache:
         previous_context_texts = previous_context_texts or []
 
         cache_params = {
+            "request_format_version": "ordered-parts-language-correction-v2",
             "provider": config.provider,
             "model_name": config.model_name,
             "input_language": config.input_language,
             "output_language": config.output_language,
             "reading_direction": config.reading_direction,
             "translation_mode": config.translation_mode,
+            "validate_output_language": getattr(config, "validate_output_language", False),
             "send_full_page_context": config.send_full_page_context,
             "temperature": config.temperature,
             "top_k": config.top_k,
@@ -518,7 +542,7 @@ class UnifiedCache:
         Returns:
             bool: True if caching is enabled (seed != -1)
         """
-        return seed != -1
+        return seed != -1 and not _benchmark_cache_disabled.get()
 
     def get_inpainted_image(self, cache_key: str) -> Optional[Image.Image]:
         """Get cached inpainted image.

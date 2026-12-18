@@ -1,3 +1,4 @@
+# Modified from meangrinch/MangaTranslator v1.20.2 (Apache-2.0).
 import re
 import unicodedata
 from typing import Callable, List, Optional, Tuple
@@ -7,15 +8,36 @@ import numpy as np
 # Markdown-like style pattern: ***bold italic***, **bold**, *italic*
 STYLE_PATTERN = re.compile(r"(\*{1,3})(.*?)(\1)")
 NO_SPACE_BEFORE_MARKER = "\uf000"
-KOREAN_NO_LINE_START_SYLLABLES = {
-    "랑",  # rang
-    "께",  # ke/kke
-    "란",  # ran
-    "게",  # ge
-    "서",  # se/seo
-    "럼",  # rum/reom
-    "면",  # myeon
+EXPLICIT_SPACE_MARKER = "\uf001"
+KOREAN_POSTPOSITION_PARTICLES = {
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "에",
+    "의",
+    "도",
+    "만",
+    "로",
+    "와",
+    "과",
+    "랑",
+    "께",
+    "란",
+    "게",
+    "서",
+    "럼",
+    "면",
+    "요",
 }
+KOREAN_POSTPOSITION_PATTERN = "|".join(
+    sorted(KOREAN_POSTPOSITION_PARTICLES, key=len, reverse=True)
+)
+KOREAN_POSTPOSITION_RE = re.compile(
+    rf"^({KOREAN_POSTPOSITION_PATTERN})(\W*)$"
+)
 
 
 def is_rtl_script(text: str) -> bool:
@@ -56,43 +78,26 @@ def is_latin_style_language(language_name: str) -> bool:
     This is used to decide whether to apply automatic hyphenation logic.
     """
     latin_style_languages = {
-        "afrikaans",
-        "albanian",
-        "bosnian",
-        "catalan",
-        "croatian",
-        "czech",
-        "danish",
-        "dutch",
         "english",
-        "estonian",
-        "filipino (tagalog)",
-        "finnish",
         "french",
-        "galician",
-        "german",
-        "hungarian",
-        "icelandic",
-        "indonesian",
-        "italian",
-        "latvian",
-        "lithuanian",
-        "malay",
-        "norwegian",
-        "polish",
-        "portuguese",
-        "romanian",
-        "serbian (latin)",
-        "slovak",
-        "slovenian",
         "spanish",
-        "swahili",
+        "german",
+        "italian",
+        "portuguese",
+        "dutch",
+        "polish",
+        "czech",
         "swedish",
-        "tagalog",
+        "danish",
+        "norwegian",
+        "finnish",
+        "hungarian",
+        "romanian",
         "turkish",
-        "uzbek",
         "vietnamese",
-        "welsh",
+        "indonesian",
+        "malay",
+        "tagalog",
     }
     return language_name.lower() in latin_style_languages
 
@@ -109,10 +114,138 @@ def _is_hangul_character(char: str) -> bool:
     )
 
 
+def _is_single_hangul_unit(text: str) -> bool:
+    return len(text) == 1 and _is_hangul_character(text)
+
+
 def strip_no_space_before_marker(token: str) -> str:
     if token.startswith(NO_SPACE_BEFORE_MARKER):
         return token[len(NO_SPACE_BEFORE_MARKER) :]
     return token
+
+
+def preserve_explicit_spaces(text: str) -> str:
+    """Protect every space after the first one in a consecutive run."""
+    return re.sub(
+        r" {2,}",
+        lambda match: " " + EXPLICIT_SPACE_MARKER * (len(match.group(0)) - 1),
+        text,
+    )
+
+
+def restore_explicit_spaces(text: str) -> str:
+    return text.replace(EXPLICIT_SPACE_MARKER, " ")
+
+
+def _token_content_without_style(token: str) -> str:
+    clean_token = strip_no_space_before_marker(token)
+    match = STYLE_PATTERN.fullmatch(clean_token)
+    return match.group(2) if match else clean_token
+
+
+def _is_korean_postposition_token(token: str) -> bool:
+    content = _token_content_without_style(token)
+    return bool(KOREAN_POSTPOSITION_RE.match(content))
+
+
+def glue_korean_postposition_particles(tokens: List[str]) -> List[str]:
+    """Leave user/LLM spacing intact.
+
+    The older behavior joined separate tokens such as "게다가 이" into
+    "게다가이" because "이" can also be a particle.  Particle protection now
+    happens only when splitting an already-attached Hangul word for wrapping.
+    """
+    return tokens
+
+
+def attach_korean_postposition_particles(text: str) -> str:
+    """Leave user/LLM spacing intact."""
+    return text
+
+
+REPEATED_SPECIAL_FULL_WEIGHT_MIN_RUN = 4
+
+
+def _is_hyphenation_special_base(char: str) -> bool:
+    return (
+        bool(char)
+        and not char.isspace()
+        and char != EXPLICIT_SPACE_MARKER
+        and not char.isalnum()
+        and not unicodedata.category(char).startswith("M")
+    )
+
+
+def _consume_hyphenation_special_unit(
+    text: str, index: int
+) -> Optional[Tuple[str, int]]:
+    if index >= len(text):
+        return None
+
+    base = text[index]
+    if not _is_hyphenation_special_base(base):
+        return None
+
+    end = index + 1
+    while end < len(text) and unicodedata.category(text[end]).startswith("M"):
+        end += 1
+    return base, end
+
+
+def hyphenation_token_length(
+    token: str,
+    special_char_weight: float = 0.0,
+) -> float:
+    clean_token = strip_no_space_before_marker(token)
+    try:
+        special_weight = max(0.0, float(special_char_weight))
+    except (TypeError, ValueError):
+        special_weight = 0.0
+
+    total = 0.0
+    index = 0
+    while index < len(clean_token):
+        ch = clean_token[index]
+        if ch.isspace() or ch == EXPLICIT_SPACE_MARKER:
+            index += 1
+            continue
+        if unicodedata.category(ch).startswith("M"):
+            index += 1
+            continue
+        if ch.isalnum():
+            total += 1.0
+            index += 1
+            continue
+
+        elif special_weight > 0.0:
+            special_unit = _consume_hyphenation_special_unit(clean_token, index)
+            if not special_unit:
+                index += 1
+                continue
+
+            base, end = special_unit
+            run_count = 1
+            scan_index = end
+            while scan_index < len(clean_token):
+                next_unit = _consume_hyphenation_special_unit(
+                    clean_token, scan_index
+                )
+                if not next_unit or next_unit[0] != base:
+                    break
+                run_count += 1
+                scan_index = next_unit[1]
+
+            repeated_weight = (
+                1.0
+                if run_count >= REPEATED_SPECIAL_FULL_WEIGHT_MIN_RUN
+                else special_weight
+            )
+            total += run_count * repeated_weight
+            index = scan_index
+            continue
+
+        index += 1
+    return total
 
 
 def split_hangul_word_for_wrapping(token: str) -> Optional[List[str]]:
@@ -139,10 +272,7 @@ def split_hangul_word_for_wrapping(token: str) -> Optional[List[str]]:
             if current_non_hangul:
                 units.append(current_non_hangul)
                 current_non_hangul = ""
-            if units and ch in KOREAN_NO_LINE_START_SYLLABLES:
-                units[-1] += ch
-            else:
-                units.append(ch)
+            units.append(ch)
         elif unicodedata.combining(ch) and units:
             units[-1] += ch
         else:
@@ -150,6 +280,16 @@ def split_hangul_word_for_wrapping(token: str) -> Optional[List[str]]:
 
     if current_non_hangul:
         units.append(current_non_hangul)
+
+    if len(units) < 2:
+        return None
+
+    if _is_korean_postposition_token(units[-1]) and units[-2]:
+        units[-2] += units[-1]
+        units.pop()
+        if len(units) >= 2 and _is_single_hangul_unit(units[-2]):
+            units[-2] += units[-1]
+            units.pop()
 
     if len(units) < 2:
         return None
@@ -225,8 +365,14 @@ KINSOKU_NOT_AT_START = set(  # Cannot start a line
 )
 KINSOKU_NOT_AT_END = set("（【「『〔〈《（［｛([")  # Cannot end a line
 
-TRAILING_PUNCT_CLOSERS = r"\)\]\}\u2019\u201D'\""
-DETACHABLE_TRAILING_PUNCT_CORE = r"[.!?]{2,}"
+TRAILING_PUNCT_CLOSER_CHARS = set(")]}>\u2019\u201D'\"")
+TRAILING_PUNCT_CLOSERS = r"\)\]\}\>\u2019\u201D'\""
+DETACHABLE_TRAILING_PUNCT_CORE = (
+    r"(?:[.!?]{2,}|\u2026+|[\u3161\u30fc\u2500\u2013\u2014\u2015-]{2,})"
+)
+DETACHABLE_LEADING_PUNCT_RE = re.compile(
+    rf"^({DETACHABLE_TRAILING_PUNCT_CORE})(.+)$"
+)
 DETACHABLE_TRAILING_PUNCT_RE = re.compile(
     rf"^(.*?)({DETACHABLE_TRAILING_PUNCT_CORE}[{TRAILING_PUNCT_CLOSERS}]*)$"
 )
@@ -234,13 +380,248 @@ DETACHED_TRAILING_PUNCT_RE = re.compile(
     rf"^{DETACHABLE_TRAILING_PUNCT_CORE}[{TRAILING_PUNCT_CLOSERS}]*$"
 )
 
+WRAPPED_SYMBOL_ORPHAN_MAX_CHARS = 1
+WRAPPED_SYMBOL_KEEP_TOGETHER_MAX_CHARS = 8
+WRAPPED_SYMBOL_SYMMETRIC_QUOTES = {'"', "'"}
+WRAPPED_SYMBOL_OPEN_TO_CLOSE = {
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    "<": ">",
+    "\u2018": "\u2019",
+    "\u201c": "\u201d",
+    "\u3008": "\u3009",
+    "\u300a": "\u300b",
+    "\u300c": "\u300d",
+    "\u300e": "\u300f",
+    "\u3010": "\u3011",
+    "\u3014": "\u3015",
+    "\u3016": "\u3017",
+    "\u3018": "\u3019",
+    "\u301a": "\u301b",
+    "\uff08": "\uff09",
+    "\uff3b": "\uff3d",
+    "\uff5b": "\uff5d",
+    "\uff1c": "\uff1e",
+}
+WRAPPED_SYMBOL_OPENERS = (
+    set(WRAPPED_SYMBOL_OPEN_TO_CLOSE) | WRAPPED_SYMBOL_SYMMETRIC_QUOTES
+)
+WRAPPED_SYMBOL_CLOSERS = (
+    set(WRAPPED_SYMBOL_OPEN_TO_CLOSE.values()) | WRAPPED_SYMBOL_SYMMETRIC_QUOTES
+)
+
+
+def _is_repeatable_special_base(char: str) -> bool:
+    if not char or char.isspace() or char.isalnum():
+        return False
+    if unicodedata.category(char).startswith("M"):
+        return False
+    return char not in TRAILING_PUNCT_CLOSER_CHARS
+
+
+def _consume_repeatable_special_unit(text: str, index: int) -> Optional[Tuple[str, int]]:
+    if index >= len(text):
+        return None
+    base = text[index]
+    if not _is_repeatable_special_base(base):
+        return None
+
+    end = index + 1
+    while end < len(text) and unicodedata.category(text[end]).startswith("M"):
+        end += 1
+    return base, end
+
+
+def _find_repeated_special_prefix_end(text: str) -> Optional[int]:
+    first = _consume_repeatable_special_unit(text, 0)
+    if not first:
+        return None
+
+    base, end = first
+    count = 1
+    while end < len(text):
+        next_unit = _consume_repeatable_special_unit(text, end)
+        if not next_unit or next_unit[0] != base:
+            break
+        count += 1
+        end = next_unit[1]
+
+    return end if count >= 2 else None
+
+
+def _find_repeated_special_suffix_start(text: str) -> Optional[int]:
+    if not text:
+        return None
+
+    suffix_end = len(text)
+    core_end = suffix_end
+    while core_end > 0 and text[core_end - 1] in TRAILING_PUNCT_CLOSER_CHARS:
+        core_end -= 1
+
+    units: List[Tuple[str, int, int]] = []
+    index = 0
+    while index < core_end:
+        unit = _consume_repeatable_special_unit(text, index)
+        if not unit:
+            index += 1
+            continue
+        base, unit_end = unit
+        units.append((base, index, unit_end))
+        index = unit_end
+
+    if not units:
+        return None
+
+    base, start, end = units[-1]
+    if end != core_end:
+        return None
+
+    count = 1
+    scan = start
+    while True:
+        previous = None
+        for candidate in units:
+            if candidate[2] == scan:
+                previous = candidate
+                break
+        if not previous or previous[0] != base:
+            break
+        count += 1
+        scan = previous[1]
+
+    return scan if count >= 2 else None
+
+
+def _is_repeated_special_trailing_punctuation(token: str) -> bool:
+    start = _find_repeated_special_suffix_start(token)
+    return start == 0 if start is not None else False
+
 
 def is_detached_trailing_punctuation(token: str) -> bool:
-    return bool(DETACHED_TRAILING_PUNCT_RE.match(token))
+    return bool(DETACHED_TRAILING_PUNCT_RE.match(token)) or (
+        _is_repeated_special_trailing_punctuation(token)
+    )
 
 
 def _is_detached_ellipsis(token: str) -> bool:
-    return is_detached_trailing_punctuation(token) and token.startswith("..")
+    return is_detached_trailing_punctuation(token) and (
+        token.startswith("..") or token.startswith("\u2026")
+    )
+
+
+def _split_detachable_boundary_punctuation(token: str) -> List[str]:
+    pieces: List[str] = []
+    remaining = token
+
+    leading_match = DETACHABLE_LEADING_PUNCT_RE.match(remaining)
+    if leading_match:
+        pieces.append(leading_match.group(1))
+        remaining = leading_match.group(2)
+    else:
+        repeated_prefix_end = _find_repeated_special_prefix_end(remaining)
+        if repeated_prefix_end is not None and repeated_prefix_end < len(remaining):
+            pieces.append(remaining[:repeated_prefix_end])
+            remaining = remaining[repeated_prefix_end:]
+
+    trailing_match = DETACHABLE_TRAILING_PUNCT_RE.match(remaining)
+    if trailing_match and trailing_match.group(1):
+        pieces.append(trailing_match.group(1))
+        pieces.append(trailing_match.group(2))
+    else:
+        repeated_suffix_start = _find_repeated_special_suffix_start(remaining)
+        if repeated_suffix_start is not None and repeated_suffix_start > 0:
+            pieces.append(remaining[:repeated_suffix_start])
+            pieces.append(remaining[repeated_suffix_start:])
+        elif remaining:
+            pieces.append(remaining)
+
+    return pieces
+
+
+def _is_symmetric_quote_context(text: str, index: int) -> bool:
+    ch = text[index]
+    if ch not in WRAPPED_SYMBOL_SYMMETRIC_QUOTES:
+        return False
+    prev_ch = text[index - 1] if index > 0 else ""
+    next_ch = text[index + 1] if index + 1 < len(text) else ""
+    return not (prev_ch.isalnum() and next_ch.isalnum())
+
+
+def _update_wrapped_symbol_stack(
+    stack: List[str],
+    ch: str,
+    token: str,
+    index: int,
+) -> bool:
+    if ch in WRAPPED_SYMBOL_SYMMETRIC_QUOTES:
+        if stack and stack[-1] == ch:
+            stack.pop()
+            return True
+        if not _is_symmetric_quote_context(token, index):
+            return False
+        stack.append(ch)
+        return False
+
+    closer = WRAPPED_SYMBOL_OPEN_TO_CLOSE.get(ch)
+    if closer:
+        stack.append(closer)
+        return False
+
+    if ch in WRAPPED_SYMBOL_CLOSERS:
+        for stack_index in range(len(stack) - 1, -1, -1):
+            if stack[stack_index] == ch:
+                del stack[stack_index:]
+                return True
+
+    return False
+
+
+def _split_attached_text_after_wrapped_symbol(
+    token: str,
+    stack: List[str],
+) -> List[str]:
+    pieces: List[str] = []
+    current = token
+
+    while current:
+        split_at: Optional[int] = None
+        local_stack = stack
+        for index, ch in enumerate(current):
+            closed_wrapper = _update_wrapped_symbol_stack(
+                local_stack,
+                ch,
+                current,
+                index,
+            )
+            if not closed_wrapper:
+                continue
+            suffix = current[index + 1 :]
+            if suffix and not suffix[0].isspace() and suffix[0] not in WRAPPED_SYMBOL_CLOSERS:
+                split_at = index + 1
+                break
+
+        if split_at is None:
+            pieces.append(current)
+            break
+
+        pieces.append(current[:split_at])
+        current = f"{NO_SPACE_BEFORE_MARKER}{current[split_at:]}"
+        pieces.append(current)
+        break
+
+    return pieces
+
+
+def _split_attached_wrapped_symbol_suffixes(tokens: List[str]) -> List[str]:
+    split_tokens: List[str] = []
+    stack: List[str] = []
+
+    for token in tokens:
+        parts = _split_attached_text_after_wrapped_symbol(token, stack)
+        split_tokens.extend(parts)
+
+    return split_tokens
 
 
 def _split_with_cjk_awareness(
@@ -293,15 +674,10 @@ def _split_with_cjk_awareness(
     if detach_trailing_punctuation:
         final_tokens = []
         for t in tokens:
-            m = DETACHABLE_TRAILING_PUNCT_RE.match(t)
-            if m and m.group(1):
-                final_tokens.append(m.group(1))
-                final_tokens.append(m.group(2))
-            else:
-                final_tokens.append(t)
-        return final_tokens
+            final_tokens.extend(_split_detachable_boundary_punctuation(t))
+        return _split_attached_wrapped_symbol_suffixes(final_tokens)
 
-    return tokens
+    return _split_attached_wrapped_symbol_suffixes(tokens)
 
 
 def tokenize_styled_text(
@@ -317,6 +693,7 @@ def tokenize_styled_text(
       while preserving style.
     - Plain text outside markers is split with CJK awareness into word/character tokens.
     """
+    text = preserve_explicit_spaces(text)
     tokens: List[Tuple[str, bool]] = []
     last_end = 0
     for match in STYLE_PATTERN.finditer(text):
@@ -361,13 +738,12 @@ def try_hyphenate_word(
     Returns:
         List of two strings (the split parts) if successful, None otherwise
     """
-    match = re.match(r"^(\W*)([\w\-]+)(\W*)$", word_str)
-    if not match:
-        return None
+    no_space_before = word_str.startswith(NO_SPACE_BEFORE_MARKER)
+    core_word = strip_no_space_before_marker(word_str)
+    leading_punc = NO_SPACE_BEFORE_MARKER if no_space_before else ""
+    trailing_punc = ""
 
-    leading_punc, core_word, trailing_punc = match.groups()
-
-    if len(core_word) < min_word_length:
+    if hyphenation_token_length(word_str) < min_word_length:
         return None
 
     def _split_with_single_hyphen(base: str, idx: int) -> Tuple[str, str]:
@@ -444,6 +820,9 @@ def _needs_space_between(
     if right_token.startswith(NO_SPACE_BEFORE_MARKER):
         return False
 
+    if _token_content_without_style(left_token).endswith(EXPLICIT_SPACE_MARKER):
+        return False
+
     left_token = strip_no_space_before_marker(left_token)
     right_token = strip_no_space_before_marker(right_token)
 
@@ -486,6 +865,113 @@ def _join_tokens_smart(
     return result
 
 
+def _plain_wrapping_token_text(token: str) -> str:
+    return _token_content_without_style(token).replace(NO_SPACE_BEFORE_MARKER, "")
+
+
+def _wrapped_symbol_stack_for_text(text: str) -> List[Tuple[str, int]]:
+    stack: List[Tuple[str, int]] = []
+    for ch in text:
+        if ch in WRAPPED_SYMBOL_SYMMETRIC_QUOTES:
+            if stack and stack[-1][0] == ch:
+                stack.pop()
+            else:
+                stack.append((ch, 0))
+            continue
+
+        closer = WRAPPED_SYMBOL_OPEN_TO_CLOSE.get(ch)
+        if closer:
+            stack.append((closer, 0))
+            continue
+
+        if ch in WRAPPED_SYMBOL_CLOSERS:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == ch:
+                    del stack[idx:]
+                    break
+            continue
+
+        if stack and not ch.isspace():
+            closer, char_count = stack[-1]
+            stack[-1] = (closer, char_count + 1)
+    return stack
+
+
+def _wrapped_symbol_tail_closer(token: str) -> Optional[str]:
+    visible_chars = 0
+    for ch in _plain_wrapping_token_text(token).lstrip():
+        if ch.isspace():
+            continue
+        if ch in WRAPPED_SYMBOL_CLOSERS:
+            if visible_chars <= WRAPPED_SYMBOL_ORPHAN_MAX_CHARS:
+                return ch
+            return None
+        if ch in WRAPPED_SYMBOL_OPENERS:
+            return None
+        visible_chars += 1
+        if visible_chars > WRAPPED_SYMBOL_ORPHAN_MAX_CHARS:
+            return None
+    return None
+
+
+def _open_wrapper_closes_within_short_span(
+    tokens: List[str],
+    break_index: int,
+    expected_closer: str,
+    chars_before_break: int,
+) -> bool:
+    visible_after_break = 0
+    for token in tokens[break_index:]:
+        for ch in _plain_wrapping_token_text(token):
+            if ch == expected_closer:
+                return (
+                    chars_before_break + visible_after_break
+                    <= WRAPPED_SYMBOL_KEEP_TOGETHER_MAX_CHARS
+                )
+            if ch.isspace() or ch in WRAPPED_SYMBOL_OPENERS or ch in WRAPPED_SYMBOL_CLOSERS:
+                continue
+            visible_after_break += 1
+            if (
+                chars_before_break + visible_after_break
+                > WRAPPED_SYMBOL_KEEP_TOGETHER_MAX_CHARS
+            ):
+                return False
+    return False
+
+
+def _break_splits_wrapped_symbol_orphan(
+    tokens: List[str],
+    break_index: int,
+    protect_short_wrapped_symbols: bool = True,
+) -> bool:
+    if break_index <= 0 or break_index >= len(tokens):
+        return False
+
+    text_before_break = "".join(
+        _plain_wrapping_token_text(token) for token in tokens[:break_index]
+    )
+    open_stack = _wrapped_symbol_stack_for_text(text_before_break)
+    if not open_stack:
+        return False
+
+    # Do not leave an opener plus only one character at the end of a line.
+    if open_stack[-1][1] <= WRAPPED_SYMBOL_ORPHAN_MAX_CHARS:
+        return True
+
+    if protect_short_wrapped_symbols:
+        for closer, char_count in reversed(open_stack):
+            if _open_wrapper_closes_within_short_span(
+                tokens, break_index, closer, char_count
+            ):
+                return True
+
+    # Do not start the next line with one character plus the matching closer.
+    tail_closer = _wrapped_symbol_tail_closer(tokens[break_index])
+    if tail_closer is None:
+        return False
+    return any(closer == tail_closer for closer, _ in open_stack)
+
+
 def find_optimal_breaks_dp(
     tokens: List[str],
     max_width: float,
@@ -494,6 +980,7 @@ def find_optimal_breaks_dp(
     badness_exponent: float = 3.0,
     hyphen_penalty: float = 1000.0,
     detach_trailing_punctuation: bool = True,
+    protect_short_wrapped_symbols: bool = True,
 ) -> Optional[List[str]]:
     """
     Pragmatic Knuth-Plass style DP to find globally optimal line breaks.
@@ -520,9 +1007,19 @@ def find_optimal_breaks_dp(
         token_w: List[float] = [word_width_func(t) for t in tokens]
 
         N = len(tokens)
+        forbidden_breaks = {
+            idx
+            for idx in range(1, N)
+            if _break_splits_wrapped_symbol_orphan(
+                tokens, idx, protect_short_wrapped_symbols
+            )
+        }
         min_cost: List[float] = [float("inf")] * (N + 1)
         path: List[int] = [0] * (N + 1)
         min_cost[0] = 0.0
+        # Slack badness is measured in pixel units and can easily reach
+        # millions, so scale the UI penalty into the same order of magnitude.
+        effective_hyphen_penalty = hyphen_penalty * max(1000.0, max_width * 25.0)
 
         for i in range(1, N + 1):
             line_width = 0.0
@@ -538,6 +1035,8 @@ def find_optimal_breaks_dp(
 
                 if line_width > max_width:
                     break
+                if j in forbidden_breaks:
+                    continue
 
                 slack = max_width - line_width
                 badness = pow(slack, badness_exponent)
@@ -552,7 +1051,7 @@ def find_optimal_breaks_dp(
                     if styled_match:
                         ends_with_hyphen = styled_match.group(2).endswith("-")
                 if ends_with_hyphen:
-                    badness += hyphen_penalty
+                    badness += effective_hyphen_penalty
 
                 total_cost = min_cost[j] + badness
                 if total_cost < min_cost[i]:
@@ -576,3 +1075,63 @@ def find_optimal_breaks_dp(
 
     except Exception:
         return None
+
+
+# LLM tag classification wrappers used for per-tag rendering settings.
+TRANSLATION_TAGS = {
+    "BN",
+    "BE",
+    "BT",
+    "BW",
+    "ON",
+    "OT",
+    "OM",
+    "OD",
+    "OE",
+    "SFX",
+    "SFXI",
+    "SFXS",
+}
+TAG_WRAPPER_PATTERN = re.compile(
+    r"^\s*<\s*([A-Za-z0-9]+)\s*>\s*(.*?)\s*<\s*/\s*\1\s*>\s*$",
+    re.DOTALL,
+)
+TAG_ANY_PATTERN = re.compile(r"<\s*/?\s*([A-Za-z0-9]+)\s*>")
+
+
+def _strip_known_translation_tags(text: str) -> str:
+    def _replace_tag(m: re.Match) -> str:
+        tag = m.group(1).upper().strip()
+        if tag in TRANSLATION_TAGS:
+            return ""
+        return m.group(0)
+
+    return TAG_ANY_PATTERN.sub(_replace_tag, text).strip()
+
+
+def extract_translation_tag(text: str) -> Tuple[Optional[str], str]:
+    """Return (TAG, inner_text) for <BN>...</BN> style model output.
+
+    Unknown tags are left untouched. Known tags are removed before rendering so
+    the visible manga text never includes classification markup.
+    """
+    raw = str(text or "")
+    match = TAG_WRAPPER_PATTERN.match(raw)
+    if match:
+        tag = match.group(1).upper().strip()
+        if tag in TRANSLATION_TAGS:
+            return tag, _strip_known_translation_tags(match.group(2))
+
+    found: Optional[str] = None
+
+    def _replace_tag(m: re.Match) -> str:
+        nonlocal found
+        tag = m.group(1).upper().strip()
+        if tag in TRANSLATION_TAGS:
+            if found is None:
+                found = tag
+            return ""
+        return m.group(0)
+
+    cleaned = TAG_ANY_PATTERN.sub(_replace_tag, raw).strip()
+    return found, cleaned

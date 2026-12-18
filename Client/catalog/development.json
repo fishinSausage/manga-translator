@@ -1,0 +1,14 @@
+[
+  {"id":"dev:north-fortress","title":"북의 요새에서","aliases":["북의요새에서","North Fortress"],"cover":""},
+  {"id":"dev:isekai-walking","title":"이세계 워킹","aliases":["Isekai Walking"],"cover":""},
+  {"id":"dev:after-the-rain","title":"After the Rain","aliases":[],"cover":"assets/covers/after-the-rain.png"},
+  {"id":"dev:last-ronin","title":"The Last Ronin","aliases":[],"cover":"assets/covers/the-last-ronin.png"},
+  {"id":"dev:blue-horizon","title":"Blue Horizon","aliases":[],"cover":"assets/covers/blue-horizon.png"},
+  {"id":"dev:moonlit-cafe","title":"Moonlit Cafe","aliases":[],"cover":"assets/covers/moonlit-cafe.png"},
+  {"id":"dev:paper-planets","title":"Paper Planets","aliases":[],"cover":"assets/covers/paper-planets.png"},
+  {"id":"dev:summer-kyoto","title":"Summer in Kyoto","aliases":[],"cover":"assets/covers/summer-in-kyoto.png"},
+  {"id":"dev:beyond-pines","title":"Beyond the Pines","aliases":[],"cover":"assets/covers/beyond-the-pines.png"},
+  {"id":"dev:midnight-express","title":"Midnight Express","aliases":[],"cover":"assets/covers/midnight-express.png"},
+  {"id":"dev:skybound","title":"Skybound","aliases":[],"cover":"assets/covers/skybound.png"},
+  {"id":"dev:garden-echoes","title":"Garden of Echoes","aliases":[],"cover":"assets/covers/garden-of-echoes.png"}
+]

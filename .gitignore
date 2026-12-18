@@ -1,0 +1,31 @@
+# Secrets and machine-specific files
+.env
+.env.*
+*.lnk
+__pycache__/
+*.pyc
+.venv/
+
+# Client: bundled runtime, models, fonts, third-party code and user data
+/Client/runtime/
+/Client/models/
+/Client/fonts/
+/Client/vendor/
+/Client/Data/
+/Client/output/
+/Client/editor_sessions/
+/Client/editor_imports/
+/Client/portable-manifest.json
+
+# Server: local data and trained model files
+/Server/.data/
+/Server/.logs/
+*.pth
+*.f32
+/Server/Collaborative Filtering/*/trained_user.json
+/Server/Collaborative Filtering/BIPN/bipn.json
+/Server/Collaborative Filtering/LightGCN/item_final.json
+
+# Presentation files
+*.pptx
+/*_preview.png
